@@ -59,7 +59,11 @@ function fundWallet(transaction: NombaTransactionEvent): void {
   );
 
   if (!customer) {
-    console.warn(`Payment into unknown account ${sanitizeForLog(transaction.aliasAccountNumber)}`);
+    console.warn(
+      `Payment into unknown account ${String(transaction.aliasAccountNumber ?? "")
+        .replace(/[\r\n]+/g, " ")
+        .replace(/[\x00-\x1F\x7F]+/g, "")}`
+    );
     return;
   }
 
