@@ -86,15 +86,6 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   if (isNew) setImmediate(() => processInbox().catch((error) => console.error("processInbox failed:", error)));
 });
 
-// An oversized or malformed body (express.raw's JSON.parse never runs on a signature mismatch
-// upstream, but a body over the limit throws before it reaches the route at all).
-app.use((err: Error & { type?: string; status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (err.type === "entity.too.large" || err.status === 413) {
-    return res.sendStatus(413);
-  }
-  next(err);
-});
-
 // Retry anything that failed, every 30 seconds.
 setInterval(() => processInbox().catch((error) => console.error("processInbox failed:", error)), 30_000);
 

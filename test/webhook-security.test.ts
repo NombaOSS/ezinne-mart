@@ -16,6 +16,9 @@ const event = {
 };
 const body = JSON.stringify(event);
 
+// Real Nomba headers, per the docs: an ISO-8601 UTC string, not epoch millis.
+const isoNow = () => new Date().toISOString();
+
 function sign(secret: string, timestamp: string): string {
   const tx = event.data.transaction;
   const signed = [
@@ -33,7 +36,7 @@ function sign(secret: string, timestamp: string): string {
 }
 
 test("a correctly signed, fresh webhook is accepted", () => {
-  const timestamp = String(Date.now());
+  const timestamp = isoNow();
   const result = checkNombaWebhook({
     rawBody: body,
     headers: { signature: sign("current-key", timestamp), timestamp },
@@ -42,7 +45,7 @@ test("a correctly signed, fresh webhook is accepted", () => {
 });
 
 test("a webhook signed with the rotated-out (non-primary) key is still accepted", () => {
-  const timestamp = String(Date.now());
+  const timestamp = isoNow();
   const result = checkNombaWebhook({
     rawBody: body,
     headers: { signature: sign("old-key", timestamp), timestamp },
@@ -51,7 +54,7 @@ test("a webhook signed with the rotated-out (non-primary) key is still accepted"
 });
 
 test("a bad signature is rejected", () => {
-  const timestamp = String(Date.now());
+  const timestamp = isoNow();
   const result = checkNombaWebhook({
     rawBody: body,
     headers: { signature: "not-a-real-signature", timestamp },
@@ -60,7 +63,7 @@ test("a bad signature is rejected", () => {
 });
 
 test("a signature compared case-insensitively would be wrong; a different-case signature is rejected", () => {
-  const timestamp = String(Date.now());
+  const timestamp = isoNow();
   const result = checkNombaWebhook({
     rawBody: body,
     headers: { signature: sign("current-key", timestamp).toUpperCase(), timestamp },
@@ -69,7 +72,7 @@ test("a signature compared case-insensitively would be wrong; a different-case s
 });
 
 test("a stale nomba-timestamp is rejected even with a correct signature", () => {
-  const timestamp = String(Date.now() - 10 * 60 * 1000); // 10 minutes old
+  const timestamp = new Date(Date.now() - 10 * 60 * 1000).toISOString(); // 10 minutes old
   const result = checkNombaWebhook({
     rawBody: body,
     headers: { signature: sign("current-key", timestamp), timestamp },
@@ -77,10 +80,18 @@ test("a stale nomba-timestamp is rejected even with a correct signature", () => 
   assert.equal(result.ok, false);
 });
 
+test("a timestamp that isn't a valid date at all is rejected, not treated as NaN-fresh", () => {
+  const result = checkNombaWebhook({
+    rawBody: body,
+    headers: { signature: sign("current-key", "not-a-date"), timestamp: "not-a-date" },
+  });
+  assert.equal(result.ok, false);
+});
+
 test("missing headers are rejected", () => {
   assert.equal(checkNombaWebhook({ rawBody: body, headers: {} }).ok, false);
   assert.equal(checkNombaWebhook({ rawBody: body, headers: { signature: "x" } }).ok, false);
-  assert.equal(checkNombaWebhook({ rawBody: body, headers: { timestamp: String(Date.now()) } }).ok, false);
+  assert.equal(checkNombaWebhook({ rawBody: body, headers: { timestamp: isoNow() } }).ok, false);
 });
 
 test("with no secret configured, the module refuses to load rather than accept everything unverified", () => {

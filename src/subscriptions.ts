@@ -101,10 +101,14 @@ export async function saveCardFromWebhook(event: NombaEvent): Promise<void> {
   // The order/transaction fields on this webhook aren't signed. Confirm with Nomba before
   // activating anything, the same way confirmCardPayment does for a regular order.
   const check = await nomba.checkout.fetchTransaction({ idType: "ORDER_REFERENCE", id: orderReference });
-  const paid = check.transactionDetails?.status === "PAYMENT SUCCESSFUL";
-  const rightAmount = toKobo(check.order?.amount ?? 0) === subscription.amount_kobo;
-  if (!paid || !rightAmount) {
-    console.warn(`Subscription ${id} webhook did not match Nomba's record, not activating`);
+  if (check.transactionDetails?.status !== "PAYMENT SUCCESSFUL") {
+    throw new Error(`Order ${orderReference} is not confirmed paid yet`); // The inbox retries.
+  }
+  // Unlike "not paid yet", a wrong amount will never fix itself on retry: the customer has
+  // already been charged, so this needs a human, not another webhook attempt.
+  if (toKobo(check.order?.amount ?? 0) !== subscription.amount_kobo) {
+    db.prepare("UPDATE subscriptions SET status = 'NEEDS_REVIEW' WHERE id = ?").run(id);
+    console.warn(`SECURITY: subscription ${id} expected ${subscription.amount_kobo} kobo, Nomba confirms a different amount`);
     return;
   }
 

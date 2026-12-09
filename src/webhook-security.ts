@@ -19,9 +19,10 @@ export interface WebhookCheck {
 }
 
 // nomba-timestamp is itself part of the signed string, so a stale one means a genuinely old
-// (or replayed-much-later) request, not just clock skew worth shrugging off.
+// (or replayed-much-later) request, not just clock skew worth shrugging off. Nomba sends it as
+// an ISO-8601 UTC string (e.g. "2026-12-09T10:00:00Z"), not epoch millis.
 function withinTolerance(timestamp: string): boolean {
-  const ts = Number(timestamp);
+  const ts = Date.parse(timestamp);
   if (!Number.isFinite(ts)) return false;
   return Math.abs(Date.now() - ts) <= TIMESTAMP_TOLERANCE_MS;
 }
