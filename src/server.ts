@@ -3,7 +3,7 @@ import { verifyWebhook } from "@nomba/node-sdk";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
 import type { NombaEvent } from "./events.js";
-import type { SubscriptionRow } from "./subscriptions.js";
+import { resendSubscriptionOtp, submitSubscriptionOtp, type SubscriptionRow } from "./subscriptions.js";
 
 // An empty secret would make verifyWebhook accept anything signed with an empty HMAC key, so
 // anyone could forge a webhook and credit their own wallet. Refuse to start instead.
@@ -30,10 +30,12 @@ app.get("/orders/:reference", (req, res) => {
   res.send(messages[order.status] ?? `Order status: ${order.status}`);
 });
 
-// Where Nomba Checkout sends a customer after paying (or declining) the first subscription charge.
-app.get("/subscriptions/:id", (req, res) => {
+// Where Nomba Checkout sends a customer after paying (or declining) the first subscription
+// charge. Keyed by public_id, not the row id: a sequential id would let anyone enumerate
+// subscriptions and read basket names, and there's no rate limit on this route.
+app.get("/subscriptions/:publicId", (req, res) => {
   const sub = row<Pick<SubscriptionRow, "status" | "basket"> | undefined>(
-    db.prepare("SELECT status, basket FROM subscriptions WHERE id = ?").get(req.params.id)
+    db.prepare("SELECT status, basket FROM subscriptions WHERE public_id = ?").get(req.params.publicId)
   );
   if (!sub) return res.status(404).send("Subscription not found");
 
@@ -44,6 +46,24 @@ app.get("/subscriptions/:id", (req, res) => {
     PAUSED: "This subscription is paused after repeated declines.",
   };
   res.send(messages[sub.status] ?? `Subscription status: ${sub.status}`);
+});
+
+app.post("/subscriptions/:publicId/otp", express.json(), async (req, res) => {
+  try {
+    await submitSubscriptionOtp(req.params.publicId, String(req.body?.otp ?? ""));
+    res.sendStatus(200);
+  } catch (error) {
+    res.status(400).send(error instanceof Error ? error.message : "Could not submit the OTP");
+  }
+});
+
+app.post("/subscriptions/:publicId/otp/resend", async (req, res) => {
+  try {
+    await resendSubscriptionOtp(req.params.publicId);
+    res.sendStatus(200);
+  } catch (error) {
+    res.status(400).send(error instanceof Error ? error.message : "Could not resend the OTP");
+  }
 });
 
 app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb" }), async (req, res) => {

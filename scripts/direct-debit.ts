@@ -14,7 +14,7 @@ switch (command) {
       customerAccountNumber: accountNumber!,
       bankCode: bankCode!,
       amount: Number(amount),
-      frequency: "MONTHLY",
+      frequency: "WEEKLY", // Matches Ezinne Mart's weekly basket.
       merchantReference: merchantReference!,
       startDate: today(),
       endDate: nextYear(),
@@ -29,6 +29,9 @@ switch (command) {
     break;
   }
   case "debit": {
+    // debitMandate has no reference field to make a retry idempotent: the SDK generates a
+    // random tracking id internally. If the outcome comes back unknown (OutcomeUnknownError),
+    // check the mandate's status before calling this again, never retry blind.
     const [mandateId, amount] = args;
     const result = await nomba.directDebits.debitMandate({ mandateId: mandateId!, amount: amount! });
     console.log(`${result.mandateId}  ${result.status}  ${result.message ?? ""}`);
