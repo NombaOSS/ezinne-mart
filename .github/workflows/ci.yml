@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 2 * * *" # every night, 03:17 in Lagos
+  workflow_dispatch: # run it by hand from the Actions tab
 
 permissions:
   contents: read
@@ -37,3 +40,25 @@ jobs:
             (cd "$dir" && npm ci --ignore-scripts && npm run lint --if-present && npm test --if-present && npm run build --if-present)
             echo "::endgroup::"
           done
+
+  contract:
+    # Nightly, and on demand: the contract tests against Nomba's real sandbox (deep dive 8).
+    # Not on every push: it's slower, it needs secrets, and a sandbox outage shouldn't block a merge.
+    name: contract (sandbox)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm run test:contract
+        env:
+          NOMBA_SANDBOX_CLIENT_ID: ${{ secrets.NOMBA_SANDBOX_CLIENT_ID }}
+          NOMBA_SANDBOX_CLIENT_SECRET: ${{ secrets.NOMBA_SANDBOX_CLIENT_SECRET }}
+          NOMBA_SANDBOX_ACCOUNT_ID: ${{ secrets.NOMBA_SANDBOX_ACCOUNT_ID }}
+          NOMBA_SANDBOX_TEST_ACCOUNT_NUMBER: ${{ secrets.NOMBA_SANDBOX_TEST_ACCOUNT_NUMBER }}
+          NOMBA_SANDBOX_TEST_BANK_CODE: ${{ secrets.NOMBA_SANDBOX_TEST_BANK_CODE }}
