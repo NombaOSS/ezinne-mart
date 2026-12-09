@@ -6,7 +6,7 @@
 // can never pass by accident against an endpoint the fake doesn't know.
 import { createHmac, randomUUID } from "node:crypto";
 
-type FaultKind = "timeout" | "lost" | "processing" | 429 | 500;
+type FaultKind = "timeout" | "lost" | "processing" | "no_name" | 400 | 429 | 500;
 
 interface Transfer {
   id: string;
@@ -35,6 +35,7 @@ export class FakeNomba {
   calls: { method: string; path: string; body: Record<string, unknown> | undefined }[] = [];
   transfers = new Map<string, Transfer>(); // merchantTxRef -> transfer, as Nomba would store it
   virtualAccounts = new Map<string, VirtualAccountTransaction[]>(); // account number -> transactions received
+  subAccounts = new Map<string, { name: string; status: string; balanceNaira: number }>(); // branch sub-accounts
   balanceNaira = 100_000;
   webhookSecret: string;
 
@@ -52,7 +53,8 @@ export class FakeNomba {
   //   "timeout"     Nomba did the work, but the answer never reached us.
   //   "lost"        The request never reached Nomba. Nothing happened.
   //   "processing"  Nomba accepted it and is still working on it (201, PENDING_BILLING).
-  //   429, 500      That HTTP status, and nothing happened.
+  //   "no_name"     A bank lookup succeeds but with no confirmed account name.
+  //   400, 429, 500 That HTTP status, and nothing happened. 400 reads as a rejection.
   failNext(path: string, kind: FaultKind): void {
     this.#faults.push({ path, kind });
   }
@@ -62,6 +64,14 @@ export class FakeNomba {
     const transfer = this.transfers.get(merchantTxRef);
     if (!transfer) throw new Error(`The fake has no transfer ${merchantTxRef}`);
     transfer.status = status;
+  }
+
+  // A branch's sub-account, as it exists on the Nomba dashboard before addBranch looks it up.
+  registerSubAccount(
+    accountId: string,
+    { name = "Branch", status = "ACTIVE", balanceNaira = 0 }: { name?: string; status?: string; balanceNaira?: number } = {}
+  ): void {
+    this.subAccounts.set(accountId, { name, status, balanceNaira });
   }
 
   // Someone pays into a customer's virtual account. Returns the webhook Nomba would send.
@@ -136,6 +146,19 @@ export class FakeNomba {
     return this.calls.filter((c) => c.method === method && c.path === path);
   }
 
+  // The checkout/card/OTP flow (subscriptions.ts) has too many test-specific branches to model
+  // as real state the way transfers and virtual accounts are above - script the response instead.
+  // One scripted response answers every call to that path; queue more to vary call by call.
+  #scripts = new Map<string, unknown[]>();
+  script(path: string, data: unknown): void {
+    this.#scripts.set(path, [...(this.#scripts.get(path) ?? []), data]);
+  }
+  #nextScript(path: string): unknown {
+    const q = this.#scripts.get(path);
+    if (!q || q.length === 0) throw new Error(`No scripted response for ${path}: call nomba.script("${path}", ...) first`);
+    return q.length > 1 ? q.shift() : q[0];
+  }
+
   // ---------- The fake API ----------
 
   // Pass this to the SDK (Ezinne Mart does it with useTransport).
@@ -147,7 +170,10 @@ export class FakeNomba {
 
     const fault = this.#takeFault(path);
     if (fault === "lost") throw new TypeError("fetch failed: connect ETIMEDOUT");
-    if (typeof fault === "number") return fail(fault, String(fault), fault === 429 ? "Too many requests" : "Internal error");
+    if (typeof fault === "number") {
+      const description = fault === 429 ? "Too many requests" : fault === 400 ? "Rejected" : "Internal error";
+      return fail(fault, String(fault), description);
+    }
 
     const headers = (init.headers ?? {}) as Record<string, string>;
 
@@ -187,6 +213,7 @@ export class FakeNomba {
     if (method === "POST" && path === "/v1/transfers/bank/lookup") {
       const accountNumber = body.accountNumber as string;
       if (!/^\d{10}$/.test(accountNumber)) return fail(400, "400", "Invalid account number");
+      if (fault === "no_name") return ok({ accountNumber, accountName: "" });
       return ok({ accountNumber, accountName: `RIDER ${accountNumber.slice(-4)} OKAFOR` });
     }
 
@@ -210,10 +237,50 @@ export class FakeNomba {
       return processing ? json({ code: "201", description: "Processing", data: transfer }, 201) : ok(transfer);
     }
 
-    if (method === "GET" && path === "/v1/transactions/accounts/single") {
+    const singleMatch = path.match(/^\/v1\/transactions\/accounts\/(?:([^/]+)\/)?single$/);
+    if (method === "GET" && singleMatch) {
       const transfer = this.transfers.get(query.get("merchantTxRef") ?? "");
       if (!transfer) return fail(404, "404", "Transaction not found");
       return ok({ ...transfer, source: "api", type: "transfer", gatewayMessage: "", merchantTxRef: transfer.meta.merchantTxRef });
+    }
+
+    if (method === "GET" && path === "/v1/accounts/sub-account-details") {
+      const accountId = query.get("accountId") ?? "";
+      const sub = this.subAccounts.get(accountId);
+      if (!sub) return fail(404, "404", "Sub account not found");
+      return ok({ accountId, accountName: sub.name, status: sub.status });
+    }
+
+    const subBalanceMatch = path.match(/^\/v1\/accounts\/([^/]+)\/balance$/);
+    if (method === "GET" && subBalanceMatch) {
+      const sub = this.subAccounts.get(subBalanceMatch[1]!);
+      if (!sub) return fail(404, "404", "Sub account not found");
+      return ok({ amount: sub.balanceNaira.toFixed(2), currency: "NGN", timeCreated: new Date().toISOString() });
+    }
+
+    // Parent -> sub account (balanceBranch's TO_BRANCH top-up).
+    if (method === "POST" && path === "/v2/transfers/wallet") {
+      return this.#walletTransfer(body, fault, {
+        debit: () => (this.balanceNaira -= body.amount as number),
+        credit: () => (this.subAccounts.get(body.receiverAccountId as string)!.balanceNaira += body.amount as number),
+      });
+    }
+
+    // Sub account -> parent (balanceBranch's TO_HQ sweep).
+    const subTransferMatch = path.match(/^\/v2\/transfers\/wallet\/([^/]+)$/);
+    if (method === "POST" && subTransferMatch) {
+      const sub = this.subAccounts.get(subTransferMatch[1]!)!;
+      return this.#walletTransfer(body, fault, {
+        debit: () => (sub.balanceNaira -= body.amount as number),
+        credit: () => (this.balanceNaira += body.amount as number),
+      });
+    }
+
+    if (
+      (method === "POST" && ["/v1/checkout/order", "/v1/checkout/tokenized-card-payment", "/v1/checkout/checkout-card-otp", "/v1/checkout/resend-otp"].includes(path)) ||
+      (method === "GET" && ["/v1/checkout/transaction", "/v1/checkout/tokenized-card-data"].includes(path))
+    ) {
+      return ok(this.#nextScript(path));
     }
 
     if (method === "GET" && path === "/v1/transactions/virtual") {
@@ -222,6 +289,34 @@ export class FakeNomba {
     }
 
     throw new Error(`The fake Nomba has no endpoint ${method} ${path}. Add it, and a contract test for it.`);
+  }
+
+  // Shared by both wallet-transfer directions: records the transfer and moves the money between
+  // whichever two balances the caller names, same shape as the bank-transfer route above.
+  #walletTransfer(
+    body: Record<string, unknown>,
+    fault: FaultKind | undefined,
+    { debit, credit }: { debit: () => void; credit: () => void }
+  ): Response {
+    const merchantTxRef = body.merchantTxRef as string;
+    const amount = body.amount as number;
+    if (this.transfers.has(merchantTxRef)) return fail(400, "400", "Suspected duplicate transaction");
+
+    const processing = fault === "processing";
+    const transfer: Transfer = {
+      id: `fake-tr-${this.transfers.size + 1}`,
+      status: processing ? "PENDING_BILLING" : "SUCCESS",
+      amount,
+      fee: 0,
+      meta: { merchantTxRef },
+      timeCreated: new Date().toISOString(),
+    };
+    this.transfers.set(merchantTxRef, transfer);
+    if (!processing) {
+      debit();
+      credit();
+    }
+    return processing ? json({ code: "201", description: "Processing", data: transfer }, 201) : ok(transfer);
   }
 
   #takeFault(path: string): FaultKind | undefined {

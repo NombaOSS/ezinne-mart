@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 
 process.env.DATABASE_PATH = ":memory:";
 const { db } = await import("../src/db.js");
@@ -8,8 +8,12 @@ await import("../src/payouts.js");
 await import("../src/bills.js");
 await import("../src/counter.js");
 const { post } = await import("../src/ledger.js");
-const { nomba } = await import("../src/nomba.js");
 const { cashEffect, postCorrection, proveBalance, reconcile } = await import("../src/reconciliation.js");
+const { startFakeNomba } = await import("./helpers.js");
+const { FakeNomba } = await import("./fake-nomba.js");
+
+let nomba: InstanceType<typeof FakeNomba>;
+beforeEach(() => (nomba = startFakeNomba()));
 
 function insertStatementLine(overrides: Partial<Record<string, unknown>>) {
   const line = {
@@ -155,11 +159,7 @@ test("the proof holds: Nomba minus the ledger equals every open item's differenc
   // Pick a Nomba balance that is exactly the ledger's balance plus every open item's diff - the
   // only value for which the proof should actually hold.
   const nombaKobo = ledgerKobo.kobo + openDiff.diff;
-  nomba.accounts.getParentBalance = (async () => ({
-    amount: (nombaKobo / 100).toFixed(2),
-    currency: "NGN",
-    timeCreated: "2026-12-08",
-  })) as typeof nomba.accounts.getParentBalance;
+  nomba.balanceNaira = nombaKobo / 100;
 
   const proof = await proveBalance();
   assert.equal(proof.nombaKobo, nombaKobo);
@@ -169,11 +169,7 @@ test("the proof holds: Nomba minus the ledger equals every open item's differenc
 });
 
 test("the proof fails loudly when Nomba's balance doesn't match what the open items explain", async () => {
-  nomba.accounts.getParentBalance = (async () => ({
-    amount: "999999.99",
-    currency: "NGN",
-    timeCreated: "2026-12-08",
-  })) as typeof nomba.accounts.getParentBalance;
+  nomba.balanceNaira = 999999.99;
 
   const proof = await proveBalance();
   assert.notEqual(proof.differenceKobo, proof.explainedKobo, "an arbitrary real balance should not coincidentally match");

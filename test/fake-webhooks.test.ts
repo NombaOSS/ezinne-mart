@@ -95,3 +95,12 @@ test("a payment Nomba doesn't know about yet waits in the inbox", async () => {
   await processInbox(); // the server's 30-second retry
   assert.equal(balanceOf(customer.customerId), 4000_00);
 });
+
+test("a non-SUCCESS transaction is not credited", async () => {
+  const customer = customerWithVirtualAccount();
+  const event = nomba.receiveBankTransfer({ ...customer, amount: 1500 });
+  nomba.virtualAccounts.get(customer.accountNumber)![0]!.status = "PENDING";
+
+  await deliver(nomba.sign(event));
+  assert.equal(balanceOf(customer.customerId), 0);
+});

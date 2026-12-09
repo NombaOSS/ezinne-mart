@@ -3,16 +3,19 @@
 // show up here too.
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
+import { TokenError } from "@nomba/node-sdk";
 
 process.env.DATABASE_PATH = ":memory:";
-const { db } = await import("../src/db.js");
-const { createDailyPayouts, resolvePayouts, sendPayout } = await import("../src/payouts.js");
+const { db, row } = await import("../src/db.js");
+const { addRider, createDailyPayouts, resolvePayouts, sendPayout } = await import("../src/payouts.js");
 const { ageOutPayout, assertBooksBalance, inFlight, owedToRider, payoutStatus, riderWithDelivery, startFakeNomba } = await import(
   "./helpers.js"
 );
 const { FakeNomba } = await import("./fake-nomba.js");
+const { nomba: client } = await import("../src/nomba.js");
 
 const TRANSFER = "/v2/transfers/bank";
+const LOOKUP = "/v1/transfers/bank/lookup";
 let nomba: InstanceType<typeof FakeNomba>;
 beforeEach(() => (nomba = startFakeNomba()));
 afterEach(assertBooksBalance);
@@ -124,4 +127,109 @@ test("a 500 is UNKNOWN: the SDK doesn't guess on money", async () => {
 
   assert.equal(await sendPayout(ref), "UNKNOWN");
   assert.equal(nomba.callsTo("POST", TRANSFER).length, 1, "no automatic retry of a transfer");
+});
+
+test("creating the day's payouts twice creates nothing the second time", async () => {
+  const { date, ref } = await riderWithDelivery();
+  assert.deepEqual(createDailyPayouts(date), [ref]);
+  assert.deepEqual(createDailyPayouts(date), []);
+});
+
+test("two workers racing the same payout: only one sends", async () => {
+  const { date, ref } = await riderWithDelivery();
+  createDailyPayouts(date);
+  const [first, second] = await Promise.all([sendPayout(ref), sendPayout(ref)]);
+  assert.ok((first === "SUCCESS" && second === null) || (first === null && second === "SUCCESS"));
+  assert.equal(nomba.callsTo("POST", TRANSFER).length, 1);
+});
+
+test("the claim is a real compare-and-set: only one of two concurrent attempts can ever win", () => {
+  // sendPayout()'s whole safety rests on this one UPDATE ... WHERE being atomic. Promise.all above
+  // can't actually prove that (sendPayout claims before its first await, so the two calls just
+  // run one after another in this single-threaded process; a naive check-then-act would pass
+  // the same way). Exercise the primitive itself twice against the same row instead.
+  db.prepare(
+    "INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES ('ezm-payout-cas-test', 1, 10000, 'CREATED')"
+  ).run();
+  const claim = () =>
+    db
+      .prepare(
+        `UPDATE payouts SET status = 'SENDING', attempts = attempts + 1, updated_at = datetime('now')
+         WHERE merchant_tx_ref = 'ezm-payout-cas-test' AND status = 'CREATED' AND attempts < 3`
+      )
+      .run();
+
+  const [a, b] = [claim(), claim()];
+  assert.ok((a.changes === 1 && b.changes === 0) || (a.changes === 0 && b.changes === 1), "exactly one claim succeeds");
+  db.prepare("DELETE FROM payouts WHERE merchant_tx_ref = 'ezm-payout-cas-test'").run();
+});
+
+test("a late delivery after the day's payout already started moving rolls into a new payout", async () => {
+  const { riderId, date, ref } = await riderWithDelivery(800);
+  createDailyPayouts(date);
+  db.prepare("UPDATE payouts SET status = 'SENDING' WHERE merchant_tx_ref = ?").run(ref);
+
+  // A delivery for the same day inserted after the payout was already created and started
+  // moving: must not be silently dropped with payout_ref left NULL forever.
+  db.prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (?, 30000, ?)").run(riderId, date);
+  const created = createDailyPayouts(date);
+
+  assert.equal(created.length, 1);
+  assert.notEqual(created[0], ref, "a new reference, not the one already sending");
+  const late = row<{ payout_ref: string }>(
+    db.prepare("SELECT payout_ref FROM deliveries WHERE delivered_on = ? AND fee_kobo = 30000").get(date)
+  );
+  assert.equal(late.payout_ref, created[0]!);
+});
+
+test("a late delivery before the day's payout is sent folds into the same payout", async () => {
+  const { riderId, date, ref } = await riderWithDelivery(700);
+  createDailyPayouts(date);
+
+  db.prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (?, 15000, ?)").run(riderId, date);
+  const created = createDailyPayouts(date);
+
+  assert.deepEqual(created, [], "no new payout: still CREATED, so the late delivery folds in");
+  const payout = row<{ amount_kobo: number }>(db.prepare("SELECT amount_kobo FROM payouts WHERE merchant_tx_ref = ?").get(ref));
+  assert.equal(payout.amount_kobo, 85000);
+});
+
+test("addRider refuses a lookup with no confirmed account name", async () => {
+  await riderWithDelivery(); // warm up this fake's token first, so the queued fault below hits
+  // the real lookup call, not a stale-token 401 the SDK retries transparently.
+  nomba.failNext(LOOKUP, "no_name");
+  await assert.rejects(() => addRider({ name: "New Rider", accountNumber: "0000000000", bankCode: "000" }));
+});
+
+test("a status stuck at PAYMENT_FAILED on every requery is eventually escalated, not requeried forever", async () => {
+  const { date, ref } = await riderWithDelivery(400);
+  createDailyPayouts(date);
+  nomba.failNext(TRANSFER, "processing");
+  assert.equal(await sendPayout(ref), "PENDING");
+
+  // Three checks in a row come back stuck at PAYMENT_FAILED: escalate instead of requerying forever.
+  for (let i = 0; i < 3; i++) {
+    nomba.settle(ref, "PAYMENT_FAILED");
+    await resolvePayouts();
+  }
+  assert.equal(payoutStatus(ref), "NEEDS_REVIEW");
+});
+
+test("repeated TokenErrors escalate to NEEDS_REVIEW instead of being stranded in CREATED", async () => {
+  // ponytail: a TokenError comes from the SDK's own token issue/refresh path, which the fake's
+  // in-process token cache doesn't exercise once a token's already been issued - stub the SDK
+  // call directly here rather than teaching the fake a whole token-expiry lifecycle for one test.
+  const { date, ref } = await riderWithDelivery(300);
+  createDailyPayouts(date);
+  client.transfers.bankTransfer = (async () => {
+    throw new TokenError(new Error("auth failed"));
+  }) as typeof client.transfers.bankTransfer;
+
+  for (let i = 0; i < 5; i++) {
+    await sendPayout(ref);
+  }
+  const payout = row<{ status: string; attempts: number }>(
+    db.prepare("SELECT status, attempts FROM payouts WHERE merchant_tx_ref = ?").get(ref)
+  );
+  assert.equal(payout.status, "NEEDS_REVIEW", "escalated instead of being silently unclaimable forever");
 });
