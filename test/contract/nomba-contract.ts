@@ -42,7 +42,7 @@ export function nombaContract(
     // Used by: addRider, and the name check before every payout
     const found = await nomba.transfers.lookupBankAccount(account!);
     assert.equal(found.accountNumber, account!.accountNumber);
-    assert.ok(found.accountName?.trim().length ?? 0 > 0);
+    assert.ok((found.accountName?.trim().length ?? 0) > 0);
   });
 
   test(`${name}: a transfer can be requeried by its merchantTxRef`, { skip: needsAccount }, async () => {

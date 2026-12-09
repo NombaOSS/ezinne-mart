@@ -4,7 +4,7 @@
   "description": "Ezinne Mart: Nomba integration example code (TypeScript)",
   "main": "index.js",
   "scripts": {
-    "test": "node --env-file=.env.test --import tsx --test 'test/**/*.test.ts'",
+    "test": "node --env-file=.env.test --import tsx --test 'test/*.test.ts'",
     "test:contract": "node --import tsx --test test/contract/sandbox.contract.test.ts",
     "build": "tsc"
   },
