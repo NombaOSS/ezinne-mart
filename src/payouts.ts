@@ -1,5 +1,5 @@
 import { isPending, NombaError, TokenError } from "@nomba/node-sdk";
-import { deliveryEarned, payoutRefunded, payoutSent, payoutSettled } from "./accounting.js";
+import { deliveryEarned, payoutRefunded, payoutRejected, payoutSent, payoutSettled } from "./accounting.js";
 import { atomically, db, row } from "./db.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -215,11 +215,18 @@ export async function sendPayout(ref: string): Promise<string | null> {
         onFailed: ({ error }) => {
           // A repeat of a reference Nomba has already seen comes back as a rejection.
           // That is not "it failed": the original may be processing. Treat it as unknown.
-          if (/duplicate/i.test(error.description ?? "")) {
+          // The same goes for any rejection on a resend (attempts > 1, from a TokenError retry or
+          // resolvePayouts resending after a 404): a 4xx here says nothing about whether the very
+          // first attempt actually landed, so it's never safe to call this FAILED.
+          if (/duplicate/i.test(error.description ?? "") || payout.attempts > 1) {
             setStatus(ref, "UNKNOWN", error.description);
             return "UNKNOWN";
           }
-          setStatus(ref, "FAILED", error.description);
+          // Never on its way after all: move the money back to what's owed to the rider.
+          atomically(() => {
+            setStatus(ref, "FAILED", error.description);
+            payoutRejected({ ref, riderId: payout.rider_id, amountKobo: payout.amount_kobo });
+          });
           return "FAILED";
         },
       }

@@ -133,6 +133,18 @@ export function payoutSettled({
   });
 }
 
+// Nomba rejects the payout outright. It never went anywhere, and the rider is owed again.
+export function payoutRejected({ ref, riderId, amountKobo }: { ref: string; riderId: number; amountKobo: number }): boolean {
+  return post({
+    reference: `${ref}:rejected`,
+    description: "Rider payout rejected by Nomba",
+    entries: [
+      { account: "payouts_in_flight", debit: amountKobo },
+      { account: riderPayable(riderId), credit: amountKobo },
+    ],
+  });
+}
+
 // Nomba refunds the payout. The money never left, and the rider is owed again.
 export function payoutRefunded({
   ref,

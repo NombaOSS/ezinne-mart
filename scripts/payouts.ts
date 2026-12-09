@@ -1,5 +1,4 @@
-import { db } from "../src/db.js";
-import { addRider, createDailyPayouts, describePayouts, recordDelivery, resolvePayouts, sendPayout } from "../src/payouts.js";
+import { addRider, describePayouts, recordDelivery, resolvePayouts } from "../src/payouts.js";
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -20,22 +19,17 @@ switch (command) {
     console.log(`Delivery recorded for rider #${riderId}`);
     break;
   }
-  case "run": {
-    // Pay for a closed day, e.g. yesterday. Safe to run as many times as you like.
-    const [date] = args;
-    const created = createDailyPayouts(date!);
-    console.log(`Created ${created.length} payout(s) for ${date}`);
-
-    const ready = db.prepare("SELECT merchant_tx_ref FROM payouts WHERE status = 'CREATED'").all() as {
-      merchant_tx_ref: string;
-    }[];
-    for (const { merchant_tx_ref } of ready) {
-      console.log(`→ ${merchant_tx_ref}: ${await sendPayout(merchant_tx_ref)}`);
-    }
-    break;
-  }
   case "resolve": {
     await resolvePayouts();
+    break;
+  }
+  case "run": {
+    console.error(
+      "`run` was removed: it sent every CREATED payout directly, skipping approval, the funds " +
+        "check, the bank name re-check, the rate limit and the circuit breaker. " +
+        "Use scripts/payout-run.ts prepare/approve/execute instead."
+    );
+    process.exit(1);
     break;
   }
   default: {

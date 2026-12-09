@@ -48,6 +48,13 @@ export function row<T>(value: unknown): T {
   return value as T;
 }
 
+// SQLite has no "ADD COLUMN IF NOT EXISTS"; this is the one place that checks before adding one,
+// instead of every module that extends another's table repeating its own PRAGMA table_info check.
+export function addColumnIfMissing(table: string, column: string, definition: string): void {
+  const columns = row<{ name: string }[]>(db.prepare(`PRAGMA table_info(${table})`).all()).map((c) => c.name);
+  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
 let transactionDepth = 0;
 
 // The one way to run several statements as a unit in this codebase. Nests via SAVEPOINT, so a
