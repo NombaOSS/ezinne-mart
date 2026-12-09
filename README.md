@@ -8,7 +8,19 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-The repository is being set up. Code will be added as the articles are written.
+**Part 1: How To Make Your First Successful Nomba API Call in the Sandbox.** Connects to Nomba with the SDK, checks the sandbox balance, creates a customer's virtual account, and lists its payments.
+
+## Running it
+
+```bash
+npm ci
+cp .env.example .env   # fill in your sandbox credentials
+npx tsx --env-file=.env scripts/check-balance.ts
+npx tsx --env-file=.env scripts/create-customer-account.ts
+npx tsx --env-file=.env scripts/check-payments.ts <accountNumber>
+```
+
+`npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
 
 ## Layout
 
