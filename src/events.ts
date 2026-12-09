@@ -4,6 +4,7 @@ import type { CustomerRow } from "./db.js";
 import { formatNaira, toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
 import { confirmCardPayment } from "./orders.js";
+import { resolvePayouts } from "./payouts.js";
 import { saveCardFromWebhook } from "./subscriptions.js";
 
 // The shape of the fields Ezinne Mart reads off a Nomba webhook event. Only event_type,
@@ -59,6 +60,11 @@ export async function handleNombaEvent(event: NombaEvent): Promise<void> {
 
   if (event.event_type === "payment_success" && orderReference?.startsWith("ezm-sub-") && orderReference.endsWith("-first")) {
     return saveCardFromWebhook(event);
+  }
+
+  // payout_success, payout_failed, payout_refund: a doorbell, not the truth. Ask Nomba.
+  if (event.event_type?.startsWith("payout_")) {
+    return resolvePayouts();
   }
 
   console.log(`Ignoring ${safeEventTypeForLog(event.event_type)} event`);

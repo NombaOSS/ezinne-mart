@@ -1,5 +1,5 @@
 import { isPending, NombaError, TokenError } from "@nomba/node-sdk";
-import { deliveryEarned, payoutRefunded, payoutSent, payoutSettled } from "./accounting.js";
+import { deliveryEarned, payoutRefunded, payoutRejected, payoutSent, payoutSettled } from "./accounting.js";
 import { atomically, db, row } from "./db.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -219,7 +219,11 @@ export async function sendPayout(ref: string): Promise<string | null> {
             setStatus(ref, "UNKNOWN", error.description);
             return "UNKNOWN";
           }
-          setStatus(ref, "FAILED", error.description);
+          // Never on its way after all: move the money back to what's owed to the rider.
+          atomically(() => {
+            setStatus(ref, "FAILED", error.description);
+            payoutRejected({ ref, riderId: payout.rider_id, amountKobo: payout.amount_kobo });
+          });
           return "FAILED";
         },
       }

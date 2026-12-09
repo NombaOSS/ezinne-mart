@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Deep dive 3: Reconciliation at Scale.** `src/reconciliation.ts` imports Nomba's bank statement (`nomba.transactions.iterateBankTransactions`, fetched with overlapping windows and deduplicated by `transactionId`), matches each side's net cash per shared key, books the one automatic fix (a difference that's exactly Nomba's unrecorded fee), and leaves everything else — a dashboard payment, a price mismatch, a missing line — as an open item for a person. `proveBalance()` checks that the gap between Nomba's real balance and the ledger's `nomba_balance` equals the sum of every open item, every time.
+**Deep dive 4: Payouts at Scale.** `src/payout-runs.ts` turns deep dive 1's single `sendPayout` into a controlled daily run: maker-checker approval for anything over ₦500,000, a pre-flight funds check (the lower of Nomba's live balance and the ledger, minus a reserve) that pays the smallest payouts first and holds the rest instead of running dry mid-run, a fresh account-name check before every payout, a shared rate limiter and worker pool that respect Nomba's POST limit, and a circuit breaker that pauses a bank after three failures in a row instead of hammering it. Held payouts can be released (never sent, same reference); rejected or refunded ones are reissued under a new one.
 
 ## Running it
 
@@ -52,6 +52,12 @@ npx tsx --env-file=.env scripts/reconcile-books.ts run <YYYY-MM-DD>
 npx tsx --env-file=.env scripts/reconcile-books.ts link <statementKey> <ledgerKey>
 npx tsx --env-file=.env scripts/reconcile-books.ts correct <key> <account> "what happened"
 npx tsx --env-file=.env scripts/reconcile-books.ts prove
+npx tsx --env-file=.env scripts/payout-run.ts prepare <YYYY-MM-DD> <preparedBy>
+npx tsx --env-file=.env scripts/payout-run.ts approve <YYYY-MM-DD> <approver>
+npx tsx --env-file=.env scripts/payout-run.ts execute <YYYY-MM-DD>
+npx tsx --env-file=.env scripts/payout-run.ts release <merchantTxRef>
+npx tsx --env-file=.env scripts/payout-run.ts reissue <merchantTxRef>
+npx tsx --env-file=.env scripts/payout-run.ts <YYYY-MM-DD>   # summary
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
