@@ -1,6 +1,8 @@
 import express from "express";
+import { describeConfig } from "./config.js";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
+import { log } from "./observability.js";
 import type { NombaEvent } from "./events.js";
 import { resendSubscriptionOtp, submitSubscriptionOtp, type SubscriptionRow } from "./subscriptions.js";
 import { checkNombaWebhook } from "./webhook-security.js";
@@ -69,7 +71,7 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   });
 
   if (!check.ok) {
-    console.warn(`Rejected webhook: ${check.reason}`);
+    log("webhook_rejected", { reason: check.reason });
     return res.sendStatus(401);
   }
 
@@ -78,19 +80,51 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   try {
     isNew = saveEvent(JSON.parse(req.body.toString("utf8")) as NombaEvent);
   } catch (error) {
-    console.error("Rejected webhook: could not save it", error);
+    log("webhook_save_failed", { message: error instanceof Error ? error.message : String(error) });
     return res.sendStatus(400);
   }
   res.sendStatus(200);
 
-  if (isNew) setImmediate(() => processInbox().catch((error) => console.error("processInbox failed:", error)));
+  if (isNew) setImmediate(() => processInbox().catch(logInboxFailure));
 });
+
+// For the load balancer: is this instance able to take traffic?
+// Keep it cheap. It checks the database answers; it doesn't call Nomba.
+let shuttingDown = false;
+app.get("/health", (_req, res) => {
+  if (shuttingDown) return res.status(503).json({ status: "shutting_down" });
+  db.prepare("SELECT 1").get();
+  res.json({ status: "ok" });
+});
+
+function logInboxFailure(error: unknown): void {
+  log("inbox_process_failed", { message: error instanceof Error ? error.message : String(error) });
+}
 
 // Retry anything that failed, every 30 seconds.
-setInterval(() => processInbox().catch((error) => console.error("processInbox failed:", error)), 30_000);
+const retries = setInterval(() => processInbox().catch(logInboxFailure), 30_000);
 
 const port = process.env.PORT ?? 3000;
-app.listen(port, () => {
-  console.log(`Ezinne Mart is listening on http://localhost:${port}`);
-  processInbox().catch((error) => console.error("processInbox failed:", error)); // Catch up on anything saved before a restart.
+const server = app.listen(port, () => {
+  log("server_started", { port, ...describeConfig() });
+  processInbox().catch(logInboxFailure); // Catch up on anything saved before a restart.
 });
+
+// On deploy, the platform sends SIGTERM. Stop taking new requests, let the ones in
+// progress finish, then exit. Webhooks Nomba sent us are already saved in the inbox,
+// so the next instance picks up anything we didn't finish.
+// Don't call nomba.revokeToken() here: the token is shared, and revoking it would
+// log out every other instance.
+function shutDown(signal: NodeJS.Signals) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("server_stopping", { signal });
+  clearInterval(retries);
+  server.close(() => {
+    log("server_stopped", { signal });
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref(); // don't hang forever
+}
+process.on("SIGTERM", shutDown);
+process.on("SIGINT", shutDown);

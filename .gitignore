@@ -6,3 +6,6 @@ dist/
 *.log
 *.db
 .DS_Store
+*.db
+*.db-wal
+*.db-shm

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { NombaError } from "@nomba/node-sdk";
 
 process.env.DATABASE_PATH = ":memory:";
-process.env.NOMBA_ACCOUNT_ID = "hq-account";
+process.env.NOMBA_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
 const { db } = await import("../src/db.js");
 const { balanceOf, post } = await import("../src/ledger.js");
 const { nomba } = await import("../src/nomba.js");

@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { cardSale } from "./accounting.js";
+import { config } from "./config.js";
 import { atomically, db, row } from "./db.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
+import { log } from "./observability.js";
 import type { NombaEvent } from "./events.js";
 
 db.exec(`
@@ -79,7 +81,7 @@ export async function startSubscription({
         currency: "NGN",
         // Unguessable, not the sequential row id: this is shown in the browser URL after
         // checkout, and a sequential id would let anyone enumerate subscriptions and baskets.
-        callbackUrl: `${process.env.APP_URL}/subscriptions/${publicId}`,
+        callbackUrl: `${config.appUrl}/subscriptions/${publicId}`,
       },
       tokenizeCard: true,
     });
@@ -108,7 +110,7 @@ export async function saveCardFromWebhook(event: NombaEvent): Promise<void> {
   // already been charged, so this needs a human, not another webhook attempt.
   if (toKobo(check.order?.amount ?? 0) !== subscription.amount_kobo) {
     db.prepare("UPDATE subscriptions SET status = 'NEEDS_REVIEW' WHERE id = ?").run(id);
-    console.warn(`SECURITY: subscription ${id} expected ${subscription.amount_kobo} kobo, Nomba confirms a different amount`);
+    log("subscription_amount_mismatch", { id, expectedKobo: subscription.amount_kobo });
     return;
   }
 
@@ -128,7 +130,7 @@ export async function saveCardFromWebhook(event: NombaEvent): Promise<void> {
   db.prepare(
     "UPDATE subscriptions SET status = 'ACTIVE', token_key = ?, card_pan = ?, next_charge_on = ? WHERE id = ?"
   ).run(card.tokenKey, card.cardPan ?? null, nextWeek, id);
-  console.log(`Subscription ${id} active. Next charge on ${nextWeek} to ${card.cardPan ?? "saved card"}`);
+  log("subscription_activated", { id, nextChargeOn: nextWeek, cardPan: card.cardPan ?? "saved card" });
 }
 
 function scheduleRetry(sub: SubscriptionRow, reason: string): void {
@@ -140,7 +142,7 @@ function scheduleRetry(sub: SubscriptionRow, reason: string): void {
          pending_reference = NULL, pending_transaction_id = NULL, otp_requested_at = NULL
      WHERE id = ?`
   ).run(tomorrow, status, sub.id);
-  console.log(`Subscription ${sub.id} ${reason}. ${status === "PAUSED" ? "Paused." : "Retrying tomorrow."}`);
+  log("subscription_retry_scheduled", { id: sub.id, reason, status });
 }
 
 function otpExpired(sub: SubscriptionRow): boolean {
@@ -184,7 +186,7 @@ export async function chargeDueSubscriptions(): Promise<void> {
         customerEmail: sub.card_email!, // Must be the email the card was saved with.
         amount: toNaira(sub.amount_kobo),
         currency: "NGN",
-        callbackUrl: `${process.env.APP_URL}/subscriptions/${sub.public_id}`,
+        callbackUrl: `${config.appUrl}/subscriptions/${sub.public_id}`,
       },
     });
 
@@ -192,7 +194,7 @@ export async function chargeDueSubscriptions(): Promise<void> {
       db.prepare(
         "UPDATE subscriptions SET status = 'AWAITING_OTP', pending_reference = ?, pending_transaction_id = ?, otp_requested_at = datetime('now') WHERE id = ?"
       ).run(orderReference, result.transactionId ?? null, sub.id);
-      console.log(`Subscription ${sub.id}: bank wants an OTP. Ask the customer to enter it within 15 minutes.`);
+      log("subscription_otp_required", { id: sub.id });
     } else if (result.status) {
       if (await confirmCharge(sub, orderReference)) confirmedThisRun.add(sub.id);
     } else {
@@ -228,7 +230,7 @@ export async function resendSubscriptionOtp(publicId: string): Promise<void> {
 async function confirmCharge(sub: SubscriptionRow, orderReference: string): Promise<boolean> {
   const check = await nomba.checkout.fetchTransaction({ idType: "ORDER_REFERENCE", id: orderReference });
   if (check.transactionDetails?.status !== "PAYMENT SUCCESSFUL") {
-    console.log(`Subscription ${sub.id}: charge not confirmed yet (${check.transactionDetails?.status}), will check again`);
+    log("subscription_charge_pending", { id: sub.id, status: check.transactionDetails?.status });
     return false;
   }
 
@@ -243,6 +245,6 @@ async function confirmCharge(sub: SubscriptionRow, orderReference: string): Prom
     ).run(next, sub.id);
     cardSale({ reference: orderReference, amountKobo: sub.amount_kobo, description: `Subscription charge: ${sub.basket}` });
   });
-  console.log(`Subscription ${sub.id}: charged ${formatNaira(sub.amount_kobo)} for ${sub.basket}. Next: ${next}`);
+  log("subscription_charged", { id: sub.id, amount: formatNaira(sub.amount_kobo), basket: sub.basket, nextChargeOn: next });
   return true;
 }

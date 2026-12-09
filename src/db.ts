@@ -6,6 +6,12 @@ export const db = new DatabaseSync(process.env.DATABASE_PATH ?? "ezinne-mart.db"
 // regardless of import order.
 db.exec("PRAGMA foreign_keys = ON");
 
+// Several processes (web servers, scheduled jobs) share this file in production.
+// WAL lets readers and a writer work at the same time; busy_timeout makes a writer wait
+// briefly for another writer instead of failing immediately.
+db.exec("PRAGMA journal_mode = WAL");
+db.exec("PRAGMA busy_timeout = 5000");
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY,

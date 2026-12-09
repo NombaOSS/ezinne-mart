@@ -4,7 +4,7 @@
   "description": "Ezinne Mart: Nomba integration example code (TypeScript)",
   "main": "index.js",
   "scripts": {
-    "test": "node --import tsx --test test/**/*.test.ts",
+    "test": "NOMBA_CLIENT_ID=test-client NOMBA_CLIENT_SECRET=test-secret NOMBA_ACCOUNT_ID=00000000-0000-0000-0000-000000000000 NOMBA_WEBHOOK_SECRETS=test-webhook-secret node --import tsx --test test/**/*.test.ts",
     "build": "tsc"
   },
   "repository": {
