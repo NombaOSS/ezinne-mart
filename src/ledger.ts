@@ -83,6 +83,7 @@ ensureAccount("sales_revenue", "revenue", "Sales of groceries");
 ensureAccount("sales_refunds", "revenue", "Refunds on sales (reduces revenue)", "debit");
 ensureAccount("delivery_costs", "expense", "Delivery fees earned by riders");
 ensureAccount("nomba_fees", "expense", "Fees charged by Nomba");
+ensureAccount("internal_transfers_in_flight", "asset", "Money moving between Ezinne Mart's own Nomba accounts");
 
 export const customerWallet = (customerId: number): string =>
   ensureAccount(`customer_wallet:${customerId}`, "liability", `Wallet of customer #${customerId}`);
