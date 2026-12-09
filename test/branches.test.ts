@@ -5,7 +5,7 @@ import { NombaError } from "@nomba/node-sdk";
 process.env.DATABASE_PATH = ":memory:";
 process.env.NOMBA_ACCOUNT_ID = "hq-account";
 const { db } = await import("../src/db.js");
-const { post } = await import("../src/ledger.js");
+const { balanceOf, post } = await import("../src/ledger.js");
 const { nomba } = await import("../src/nomba.js");
 const { addBranch, balanceBranch, branchReport, resolveSweeps } = await import("../src/branches.js");
 
@@ -68,6 +68,43 @@ test("a sweep that times out stays UNKNOWN until resolved, then settles", async 
 
   const resolved = db.prepare("SELECT status FROM sweeps WHERE merchant_tx_ref = ?").get("ezm-sweep-ogui-2026-12-10-up") as { status: string };
   assert.equal(resolved.status, "SUCCESS");
+});
+
+test("a branch below its float is topped up from HQ, not swept up", async () => {
+  // Drain the branch down to ₦500, well below its ₦20,000 float, whatever it currently holds.
+  const drain = balanceOf("nomba_balance:ogui") - 50_000;
+  post({ reference: "drain-branch", description: "test", entries: [{ account: "sales_revenue:ogui", debit: drain }, { account: "nomba_balance:ogui", credit: drain }] });
+  nomba.accounts.getSubAccountBalance = (async () => ({ amount: "500", currency: "NGN", timeCreated: "" })) as typeof nomba.accounts.getSubAccountBalance;
+  nomba.transfers.walletTransfer = (async (_params: unknown, options: { onSuccess?: () => unknown }) =>
+    options.onSuccess?.()) as typeof nomba.transfers.walletTransfer;
+
+  const status = await balanceBranch("ogui", "2026-12-12");
+  assert.equal(status, "SUCCESS");
+
+  const sweep = db.prepare("SELECT direction FROM sweeps WHERE merchant_tx_ref = ?").get("ezm-sweep-ogui-2026-12-12-down") as {
+    direction: string;
+  };
+  assert.equal(sweep.direction, "TO_BRANCH");
+
+  const [branchReportRow] = await branchReport();
+  assert.equal(branchReportRow!["Ledger balance"], "₦20,000.00", "the branch is topped back up to its float");
+});
+
+test("re-running a sweep that's already in flight reports its real status, not \"already at float\"", async () => {
+  post({ reference: "seed-branch-5", description: "test", entries: [{ account: "nomba_balance:ogui", debit: 1_000_000 }, { account: "sales_revenue:ogui", credit: 1_000_000 }] });
+  nomba.accounts.getSubAccountBalance = (async () => ({ amount: "40000", currency: "NGN", timeCreated: "" })) as typeof nomba.accounts.getSubAccountBalance;
+  nomba.transfers.walletTransferFromSubAccount = (async (_sub: string, _params: unknown, options: { onPending?: () => unknown }) =>
+    options.onPending?.()) as typeof nomba.transfers.walletTransferFromSubAccount;
+
+  const first = await balanceBranch("ogui", "2026-12-13");
+  assert.equal(first, "UNKNOWN");
+
+  // New sales came in after the first (unresolved) sweep claimed its amount, so the branch is
+  // above float again - same day, same ref, but the earlier attempt is still unresolved.
+  post({ reference: "seed-branch-6", description: "test", entries: [{ account: "nomba_balance:ogui", debit: 1_000_000 }, { account: "sales_revenue:ogui", credit: 1_000_000 }] });
+
+  const again = await balanceBranch("ogui", "2026-12-13");
+  assert.equal(again, "UNKNOWN", "not null: the earlier sweep for today is still unresolved");
 });
 
 test("a 404 on resolve means not found yet, so the sweep is left alone", async () => {

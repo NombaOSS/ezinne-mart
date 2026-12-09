@@ -3,7 +3,8 @@ import { internalTransferReturned, internalTransferSent, internalTransferSettled
 import { atomically, db, row } from "./db.js";
 import { balanceOf, ensureAccount } from "./ledger.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
-import { nomba } from "./nomba.js";
+import { nomba, parentAccountId } from "./nomba.js";
+import { on404 } from "./requery.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS branches (
@@ -19,9 +20,18 @@ db.exec(`
     direction TEXT NOT NULL CHECK (direction IN ('TO_HQ', 'TO_BRANCH')),
     amount_kobo INTEGER NOT NULL,
     status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
+
+const MAX_ATTEMPTS = 3;
+
+// Sent to Nomba and still waiting to hear back - not yet settled, not yet known to have failed.
+export function isSweepInFlight(ref: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sweeps WHERE merchant_tx_ref = ? AND status IN ('SENDING', 'UNKNOWN')").get(ref));
+}
 
 export interface BranchRow {
   code: string;
@@ -36,6 +46,8 @@ export interface SweepRow {
   direction: "TO_HQ" | "TO_BRANCH";
   amount_kobo: number;
   status: string;
+  attempts: number;
+  last_error: string | null;
   updated_at: string;
 }
 
@@ -97,6 +109,12 @@ export async function balanceBranch(code: string, date: string): Promise<string 
     "INSERT INTO sweeps (merchant_tx_ref, branch_code, direction, amount_kobo, status) VALUES (?, ?, ?, ?, 'CREATED') ON CONFLICT DO NOTHING"
   ).run(ref, code, direction, Math.abs(difference));
 
+  // ON CONFLICT DO NOTHING above means a re-run for the same day's difference hits an existing
+  // row instead of creating one. If that row already moved past CREATED, report its real status
+  // instead of silently no-oping sendSweep and reporting "already at float" for a sweep in flight.
+  const existing = row<SweepRow>(db.prepare("SELECT * FROM sweeps WHERE merchant_tx_ref = ?").get(ref));
+  if (existing.status !== "CREATED") return existing.status;
+
   return sendSweep(ref);
 }
 
@@ -104,8 +122,11 @@ async function sendSweep(ref: string): Promise<string | null> {
   // Claim it, and record the money as in flight, in one step (deep dive 1, principle 2).
   const sweep = atomically(() => {
     const claimed = db
-      .prepare("UPDATE sweeps SET status = 'SENDING', updated_at = datetime('now') WHERE merchant_tx_ref = ? AND status = 'CREATED'")
-      .run(ref);
+      .prepare(
+        `UPDATE sweeps SET status = 'SENDING', attempts = attempts + 1, updated_at = datetime('now')
+         WHERE merchant_tx_ref = ? AND status = 'CREATED' AND attempts < ?`
+      )
+      .run(ref, MAX_ATTEMPTS);
     if (claimed.changes === 0) return null;
     const sweepRow = row<SweepRow>(db.prepare("SELECT * FROM sweeps WHERE merchant_tx_ref = ?").get(ref));
     internalTransferSent({ ref, fromCash: from(sweepRow), amountKobo: sweepRow.amount_kobo });
@@ -132,7 +153,7 @@ async function sendSweep(ref: string): Promise<string | null> {
     const result = sweep.direction === "TO_HQ"
       ? await nomba.transfers.walletTransferFromSubAccount<string>(
           branch.sub_account_id,
-          { ...params, receiverAccountId: process.env.NOMBA_ACCOUNT_ID! },
+          { ...params, receiverAccountId: parentAccountId },
           outcomes
         )
       : await nomba.transfers.walletTransfer<string>({ ...params, receiverAccountId: branch.sub_account_id }, outcomes);
@@ -145,8 +166,12 @@ async function sendSweep(ref: string): Promise<string | null> {
 
 const from = (sweep: SweepRow): string => (sweep.direction === "TO_HQ" ? cashAccount(sweep.branch_code) : cashAccount(null));
 const to = (sweep: SweepRow): string => (sweep.direction === "TO_HQ" ? cashAccount(null) : cashAccount(sweep.branch_code));
-const setStatus = (ref: string, status: string): string => {
-  db.prepare("UPDATE sweeps SET status = ?, updated_at = datetime('now') WHERE merchant_tx_ref = ?").run(status, ref);
+const setStatus = (ref: string, status: string, lastError: string | null = null): string => {
+  db.prepare("UPDATE sweeps SET status = ?, last_error = ?, updated_at = datetime('now') WHERE merchant_tx_ref = ?").run(
+    status,
+    lastError,
+    ref
+  );
   return status;
 };
 
@@ -178,8 +203,20 @@ export async function resolveSweeps(): Promise<void> {
           ? await nomba.requery.fetchSubAccountTransaction(branch.sub_account_id, { merchantTxRef: sweep.merchant_tx_ref })
           : await nomba.requery.fetchParentTransaction({ merchantTxRef: sweep.merchant_tx_ref });
     } catch (error) {
-      if (error instanceof NombaError && error.status === 404) continue; // Deep dive 1's rules apply: wait, then resend.
-      throw error;
+      if (!(error instanceof NombaError) || error.status !== 404) throw error;
+
+      switch (on404(sweep, { maxAttempts: MAX_ATTEMPTS, quietMinutes: 5 })) {
+        case "wait":
+          break;
+        case "review":
+          setStatus(sweep.merchant_tx_ref, "NEEDS_REVIEW", "Not found at Nomba after max attempts");
+          break;
+        case "resend":
+          setStatus(sweep.merchant_tx_ref, "CREATED", "Not found at Nomba, resending with the same reference");
+          console.log(`↻ ${sweep.merchant_tx_ref}: ${await sendSweep(sweep.merchant_tx_ref)}`);
+          break;
+      }
+      continue;
     }
     const status = transaction.status?.toUpperCase();
     if (status === "SUCCESS") settle(sweep);
