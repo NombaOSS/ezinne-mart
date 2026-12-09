@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Deep dive 2: From a Wallet Table to a Double-Entry Ledger.** The beginner series' single `wallet_entries` table is replaced by `src/ledger.ts`, a real double-entry ledger (accounts, immutable transactions, enforced foreign keys, debits always equal credits) with a chart of accounts and one posting-rule function per business event in `src/accounting.ts`. `credit`/`debit`/`balanceOf` in `src/wallet.ts` keep their exact signatures, so every earlier caller is unchanged; `scripts/migrate-wallets-to-ledger.ts` moves existing balances across and checks every one still matches. `scripts/books.ts` prints the whole business's trial balance and proves `Assets = Liabilities + Profit`.
+**Deep dive 3: Reconciliation at Scale.** `src/reconciliation.ts` imports Nomba's bank statement (`nomba.transactions.iterateBankTransactions`, fetched with overlapping windows and deduplicated by `transactionId`), matches each side's net cash per shared key, books the one automatic fix (a difference that's exactly Nomba's unrecorded fee), and leaves everything else — a dashboard payment, a price mismatch, a missing line — as an open item for a person. `proveBalance()` checks that the gap between Nomba's real balance and the ledger's `nomba_balance` equals the sum of every open item, every time.
 
 ## Running it
 
@@ -48,6 +48,10 @@ npx tsx --env-file=.env scripts/payouts.ts resolve            # run every few mi
 npx tsx --env-file=.env scripts/payouts.ts
 npx tsx --env-file=.env scripts/migrate-wallets-to-ledger.ts   # one-off, safe to run twice
 npx tsx --env-file=.env scripts/books.ts                       # trial balance for the whole business
+npx tsx --env-file=.env scripts/reconcile-books.ts run <YYYY-MM-DD>
+npx tsx --env-file=.env scripts/reconcile-books.ts link <statementKey> <ledgerKey>
+npx tsx --env-file=.env scripts/reconcile-books.ts correct <key> <account> "what happened"
+npx tsx --env-file=.env scripts/reconcile-books.ts prove
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
