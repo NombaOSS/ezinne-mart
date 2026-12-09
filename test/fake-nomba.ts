@@ -115,9 +115,9 @@ export class FakeNomba {
     event: { event_type: string; requestId: string; data?: Record<string, unknown> },
     { sentAt = new Date(), secret = this.webhookSecret }: { sentAt?: Date; secret?: string } = {}
   ): { rawBody: string; headers: { signature: string; timestamp: string } } {
-    // Signed as an epoch-millisecond string, the same format checkNombaWebhook compares against
-    // Date.now() for freshness (see src/webhook-security.ts).
-    const timestamp = String(sentAt.getTime());
+    // Nomba sends nomba-timestamp as an ISO-8601 UTC string, not epoch millis - see
+    // src/webhook-security.ts's withinTolerance, which parses it with Date.parse.
+    const timestamp = sentAt.toISOString();
     const m = (event.data?.merchant ?? {}) as { userId?: string; walletId?: string };
     const t = (event.data?.transaction ?? {}) as { transactionId?: string; type?: string; time?: string; responseCode?: string };
     const signed = [event.event_type, event.requestId, m.userId, m.walletId, t.transactionId, t.type, t.time, t.responseCode, timestamp]
