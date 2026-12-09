@@ -1,0 +1,33 @@
+{
+  "name": "ezinne-mart",
+  "version": "1.0.0",
+  "description": "Ezinne Mart: Nomba integration example code (TypeScript)",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --import tsx --test test/**/*.test.ts",
+    "build": "tsc"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NombaOSS/ezinne-mart.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/NombaOSS/ezinne-mart/issues"
+  },
+  "homepage": "https://github.com/NombaOSS/ezinne-mart#readme",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@nomba/node-sdk": "^0.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
