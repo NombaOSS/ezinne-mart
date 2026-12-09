@@ -25,6 +25,10 @@ export interface NombaEvent {
   };
 }
 
+function sanitizeForLog(value: unknown): string {
+  return String(value ?? "").replace(/[\r\n]+/g, " ").replace(/[\x00-\x1F\x7F]+/g, "");
+}
+
 export function handleNombaEvent(event: NombaEvent): void {
   const transaction = event.data?.transaction;
 
@@ -32,7 +36,7 @@ export function handleNombaEvent(event: NombaEvent): void {
     return fundWallet(transaction);
   }
 
-  console.log(`Ignoring ${event.event_type} event`);
+  console.log(`Ignoring ${sanitizeForLog(event.event_type)} event`);
 }
 
 function fundWallet(transaction: NombaTransactionEvent): void {
@@ -43,7 +47,7 @@ function fundWallet(transaction: NombaTransactionEvent): void {
   );
 
   if (!customer) {
-    console.warn(`Payment into unknown account ${transaction.aliasAccountNumber}`);
+    console.warn(`Payment into unknown account ${sanitizeForLog(transaction.aliasAccountNumber)}`);
     return;
   }
 
@@ -53,6 +57,6 @@ function fundWallet(transaction: NombaTransactionEvent): void {
   console.log(
     credited
       ? `Credited ${customer.name}'s wallet with ${formatNaira(amountKobo)}`
-      : `Already credited transaction ${transaction.transactionId}, skipping`
+      : `Already credited transaction ${sanitizeForLog(transaction.transactionId)}, skipping`
   );
 }
