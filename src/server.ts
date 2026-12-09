@@ -1,5 +1,6 @@
 import express from "express";
 import { verifyWebhook } from "@nomba/node-sdk";
+import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
 import type { NombaEvent } from "./events.js";
 
@@ -11,6 +12,22 @@ if (!webhookSecret) {
 }
 
 const app = express();
+
+// Where Nomba Checkout sends the customer after paying.
+// The redirect proves nothing: show what our database says, which only the webhook updates.
+app.get("/orders/:reference", (req, res) => {
+  const order = row<{ status: string } | undefined>(
+    db.prepare("SELECT status FROM orders WHERE reference = ?").get(req.params.reference)
+  );
+  if (!order) return res.status(404).send("Order not found");
+
+  const messages: Record<string, string> = {
+    PAID: "Payment received. Ezinne Mart is packing your order.",
+    AWAITING_PAYMENT: "We're confirming your payment. Refresh in a few seconds.",
+    CANCELLED: "This order was cancelled.",
+  };
+  res.send(messages[order.status] ?? `Order status: ${order.status}`);
+});
 
 app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb" }), async (req, res) => {
   const genuine = verifyWebhook(

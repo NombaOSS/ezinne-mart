@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 5: How To Handle Nomba Webhooks Reliably.** A webhook inbox saves every event and replies `200` before doing any work, so a slow handler or a bug can't lose an event or double-process it. A reconciliation job settles pending bill purchases and counter sales, and a script finds and replays missed webhooks.
+**Part 6: How To Handle Refunds and Cancellations With Nomba Checkout.** Takes card payments for grocery orders through Nomba Checkout, confirms them from the webhook (never the redirect), and handles cancelling unpaid orders and refunding paid ones, wallet or card, in full or in part, never twice.
 
 ## Running it
 
@@ -31,6 +31,10 @@ npx tsx --env-file=.env scripts/reconcile.ts
 npx tsx --env-file=.env scripts/missed-webhooks.ts
 npx tsx --env-file=.env scripts/missed-webhooks.ts repush <hookRequestId>
 npx tsx --env-file=.env scripts/missed-webhooks.ts replay <startDate> <endDate>   # e.g. while the server was down
+npx tsx --env-file=.env scripts/order.ts wallet <customerId> <amount>
+npx tsx --env-file=.env scripts/order.ts card <customerId> <amount>
+npx tsx --env-file=.env scripts/order.ts cancel <reference>
+npx tsx --env-file=.env scripts/order.ts refund <reference> [amount] [accountNumber] [bankCode]
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
