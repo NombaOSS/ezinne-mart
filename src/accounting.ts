@@ -145,6 +145,68 @@ export function payoutRejected({ ref, riderId, amountKobo }: { ref: string; ride
   });
 }
 
+// ---------- Branches ----------
+
+// A sale at a branch: the money lands in that branch's sub-account, and the revenue is the branch's.
+export function branchSale({
+  branch,
+  reference,
+  amountKobo,
+  feeKobo = 0,
+  description,
+}: {
+  branch: string;
+  reference: string;
+  amountKobo: number;
+  feeKobo?: number;
+  description: string;
+}): boolean {
+  return post({
+    reference: `${reference}:paid`,
+    description,
+    entries: [
+      { account: `nomba_balance:${branch}`, debit: amountKobo - feeKobo },
+      ...(feeKobo > 0 ? [{ account: "nomba_fees", debit: feeKobo }] : []),
+      { account: `sales_revenue:${branch}`, credit: amountKobo },
+    ],
+  });
+}
+
+// Moving money between two Nomba accounts Ezinne Mart owns. Not revenue, not an expense:
+// the money is only ever in one of three places: where it was, in flight, or where it's going.
+export function internalTransferSent({ ref, fromCash, amountKobo }: { ref: string; fromCash: string; amountKobo: number }): boolean {
+  return post({
+    reference: `${ref}:sent`,
+    description: "Internal transfer sent",
+    entries: [
+      { account: "internal_transfers_in_flight", debit: amountKobo },
+      { account: fromCash, credit: amountKobo },
+    ],
+  });
+}
+
+export function internalTransferSettled({ ref, toCash, amountKobo }: { ref: string; toCash: string; amountKobo: number }): boolean {
+  return post({
+    reference: `${ref}:settled`,
+    description: "Internal transfer arrived",
+    entries: [
+      { account: toCash, debit: amountKobo },
+      { account: "internal_transfers_in_flight", credit: amountKobo },
+    ],
+  });
+}
+
+export function internalTransferReturned({ ref, fromCash, amountKobo }: { ref: string; fromCash: string; amountKobo: number }): boolean {
+  return post({
+    reference: `${ref}:returned`,
+    description: "Internal transfer returned",
+    entries: [
+      { account: fromCash, debit: amountKobo },
+      { account: "internal_transfers_in_flight", credit: amountKobo },
+    ],
+  });
+}
+
 // Nomba refunds the payout. The money never left, and the rider is owed again.
 export function payoutRefunded({
   ref,

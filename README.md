@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Deep dive 4: Payouts at Scale.** `src/payout-runs.ts` turns deep dive 1's single `sendPayout` into a controlled daily run: maker-checker approval for anything over ₦500,000, a pre-flight funds check (the lower of Nomba's live balance and the ledger, minus a reserve) that pays the smallest payouts first and holds the rest instead of running dry mid-run, a fresh account-name check before every payout, a shared rate limiter and worker pool that respect Nomba's POST limit, and a circuit breaker that pauses a bank after three failures in a row instead of hammering it. Held payouts can be released (never sent, same reference); rejected or refunded ones are reissued under a new one.
+**Deep dive 5: Branches With Sub-Accounts.** `src/branches.ts` gives each branch its own Nomba sub-account (opened on the dashboard, registered and checked by code), its own cash (`nomba_balance:<branch>`) and revenue (`sales_revenue:<branch>`) accounts in the one ledger, and its own terminals, requeried on the sub-account rather than the parent. A daily sweep moves a branch's takings above its float up to HQ, or tops a branch below its float back up, using the same intent-based references, claim-then-send and in-flight account pattern as rider payouts. `branchReport()` compares every branch's sub-account balance with the ledger at a glance.
 
 ## Running it
 
@@ -59,6 +59,12 @@ npx tsx --env-file=.env scripts/payout-run.ts reissue <merchantTxRef>
 npx tsx --env-file=.env scripts/payout-run.ts release <merchantTxRef>
 npx tsx --env-file=.env scripts/payout-run.ts reissue <merchantTxRef>
 npx tsx --env-file=.env scripts/payout-run.ts <YYYY-MM-DD>   # summary
+npx tsx --env-file=.env scripts/branches.ts add <code> "<name>" <subAccountId> <floatNaira>
+npx tsx --env-file=.env scripts/branches.ts assign-terminal <code> <serialNumber> "<label>"
+npx tsx --env-file=.env scripts/branches.ts charge <code> <terminalId> <amount>
+npx tsx --env-file=.env scripts/branches.ts balance <YYYY-MM-DD> <code> [code...]
+npx tsx --env-file=.env scripts/branches.ts resolve
+npx tsx --env-file=.env scripts/branches.ts   # report
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.

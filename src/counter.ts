@@ -1,6 +1,7 @@
 import { NombaError } from "@nomba/node-sdk";
-import { cardSale } from "./accounting.js";
-import { atomically, db, row } from "./db.js";
+import { branchSale, cardSale } from "./accounting.js";
+import { getBranch } from "./branches.js";
+import { addColumnIfMissing, atomically, db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
 import { isFinalFailure } from "./transaction-status.js";
@@ -11,15 +12,18 @@ db.exec(`
     terminal_id TEXT NOT NULL,
     amount_kobo INTEGER NOT NULL,
     status TEXT NOT NULL,
+    branch_code TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
+addColumnIfMissing("counter_sales", "branch_code", "TEXT");
 
 export interface CounterSaleRow {
   merchant_tx_ref: string;
   terminal_id: string;
   amount_kobo: number;
   status: string;
+  branch_code: string | null;
   created_at: string;
 }
 
@@ -31,20 +35,34 @@ export function isCounterSaleInFlight(merchantTxRef: string): boolean {
   );
 }
 
-function markPaid(merchantTxRef: string): void {
+function markPaid(merchantTxRef: string, feeKobo = 0): void {
   const sale = row<CounterSaleRow>(db.prepare("SELECT * FROM counter_sales WHERE merchant_tx_ref = ?").get(merchantTxRef));
   atomically(() => {
     setStatus.run("PAID", merchantTxRef);
-    cardSale({ reference: merchantTxRef, amountKobo: sale.amount_kobo, description: "In-store card sale" });
+    if (sale.branch_code) {
+      branchSale({ branch: sale.branch_code, reference: merchantTxRef, amountKobo: sale.amount_kobo, feeKobo, description: "Branch card sale" });
+    } else {
+      cardSale({ reference: merchantTxRef, amountKobo: sale.amount_kobo, description: "In-store card sale" });
+    }
   });
 }
 
 // Sends the amount to the terminal so the cashier doesn't have to type it.
-export async function startCounterSale({ terminalId, amount }: { terminalId: string; amount: number }): Promise<string> {
+export async function startCounterSale({
+  terminalId,
+  amount,
+  branch,
+}: {
+  terminalId: string;
+  amount: number;
+  branch?: string;
+}): Promise<string> {
+  if (branch) getBranch(branch); // throws if unknown, before the customer pays
+
   const merchantTxRef = `ezm-counter-${crypto.randomUUID()}`;
   db.prepare(
-    "INSERT INTO counter_sales (merchant_tx_ref, terminal_id, amount_kobo, status) VALUES (?, ?, ?, 'WAITING_FOR_CARD')"
-  ).run(merchantTxRef, terminalId, toKobo(amount));
+    "INSERT INTO counter_sales (merchant_tx_ref, terminal_id, amount_kobo, status, branch_code) VALUES (?, ?, ?, 'WAITING_FOR_CARD', ?)"
+  ).run(merchantTxRef, terminalId, toKobo(amount), branch ?? null);
 
   await nomba.terminals.pushPaymentRequest(
     terminalId,
@@ -73,7 +91,10 @@ export async function checkCounterSale(merchantTxRef: string): Promise<CounterSa
 
   let transaction;
   try {
-    transaction = await nomba.requery.fetchParentTransaction({ merchantTxRef });
+    // A branch terminal's sales land in the branch's sub-account, so that's where we look.
+    transaction = sale.branch_code
+      ? await nomba.requery.fetchSubAccountTransaction(getBranch(sale.branch_code).sub_account_id, { merchantTxRef })
+      : await nomba.requery.fetchParentTransaction({ merchantTxRef });
   } catch (error) {
     // No transaction yet means the customer hasn't paid yet.
     if (error instanceof NombaError && error.status === 404) return "WAITING_FOR_CARD";
@@ -84,7 +105,7 @@ export async function checkCounterSale(merchantTxRef: string): Promise<CounterSa
     if (toKobo(transaction.amount) !== sale.amount_kobo) {
       throw new Error(`Amount mismatch on ${merchantTxRef}: expected ${sale.amount_kobo} kobo`);
     }
-    markPaid(merchantTxRef);
+    markPaid(merchantTxRef, toKobo(transaction.fixedCharge ?? 0));
     return "PAID";
   }
 

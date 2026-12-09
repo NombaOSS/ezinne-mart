@@ -1,3 +1,4 @@
+import { isSweepInFlight } from "./branches.js";
 import { isBillInFlight } from "./bills.js";
 import { isCounterSaleInFlight } from "./counter.js";
 import { atomically, db, row } from "./db.js";
@@ -170,7 +171,7 @@ function orderTransactionIds(): Map<string, string> {
 
 // The key a ledger transaction is known by at Nomba.
 function keyForLedgerReference(reference: string, orderTxIds: Map<string, string>): string {
-  const base = reference.replace(/:(settled|paid)$/, "");
+  const base = reference.replace(/:(settled|paid|sent|returned)$/, "");
   const transactionId = orderTxIds.get(base);
   if (transactionId) return transactionId;
   return base.replace(/^recon-(fee|correction):/, "");
@@ -225,7 +226,7 @@ function statementByKey(): Map<string, StatementKeyEntry> {
 
 // Is this something Ezinne Mart knows it sent, and is still waiting to hear about?
 function inFlight(key: string): boolean {
-  return isPayoutInFlight(key) || isBillInFlight(key) || isCounterSaleInFlight(key);
+  return isPayoutInFlight(key) || isBillInFlight(key) || isCounterSaleInFlight(key) || isSweepInFlight(key);
 }
 
 // ---------- 3. Compare and classify ----------

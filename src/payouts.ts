@@ -3,6 +3,7 @@ import { deliveryEarned, payoutRefunded, payoutRejected, payoutSent, payoutSettl
 import { atomically, db, row } from "./db.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
+import { on404 } from "./requery.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS riders (
@@ -284,20 +285,17 @@ async function resolveOnePayout(payout: PayoutRow): Promise<void> {
   } catch (error) {
     if (!(error instanceof NombaError) || error.status !== 404) throw error;
 
-    // Nomba has no record of it. Only resend if we never got any answer, and only after
-    // giving a slow request time to show up. Resend with the SAME reference.
-    const quietFor5Min = row<{ quiet: number }>(
-      db.prepare("SELECT updated_at < datetime('now', '-5 minutes') AS quiet FROM payouts WHERE merchant_tx_ref = ?").get(ref)
-    ).quiet;
-    if (payout.status === "PENDING" || !quietFor5Min) return;
-
-    if (payout.attempts >= MAX_ATTEMPTS) {
-      setStatus(ref, "NEEDS_REVIEW", "Not found at Nomba after max attempts");
-      return;
+    switch (on404(payout, { maxAttempts: MAX_ATTEMPTS, quietMinutes: 5, waitingStatus: "PENDING" })) {
+      case "wait":
+        return;
+      case "review":
+        setStatus(ref, "NEEDS_REVIEW", "Not found at Nomba after max attempts");
+        return;
+      case "resend":
+        setStatus(ref, "CREATED", "Not found at Nomba, resending with the same reference");
+        console.log(`↻ ${ref}: ${await sendPayout(ref)}`);
+        return;
     }
-    setStatus(ref, "CREATED", "Not found at Nomba, resending with the same reference");
-    console.log(`↻ ${ref}: ${await sendPayout(ref)}`);
-    return;
   }
 
   const status = transaction.status?.toUpperCase();
