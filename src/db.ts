@@ -2,6 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 
 export const db = new DatabaseSync(process.env.DATABASE_PATH ?? "ezinne-mart.db");
 
+// Enforced here, not in whichever module happens to declare a REFERENCES column, so it's on
+// regardless of import order.
+db.exec("PRAGMA foreign_keys = ON");
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS customers (
     id INTEGER PRIMARY KEY,

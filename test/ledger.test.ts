@@ -49,3 +49,64 @@ test("the trial balance always balances: total debits equal total credits", () =
   const totalCredits = rows.reduce((sum, r) => sum + r.credits, 0);
   assert.equal(totalDebits, totalCredits);
 });
+
+const { walletFunded, cardSale, cardRefund, billSettled, deliveryEarned, payoutSent, payoutSettled, payoutRefunded } = await import(
+  "../src/accounting.js"
+);
+const { riderPayable } = await import("../src/ledger.js");
+
+test("walletFunded splits Nomba's fee out of what the customer's wallet gets", () => {
+  customerWallet(201);
+  walletFunded({ customerId: 201, transactionId: "wf-1", amountKobo: 10000, feeKobo: 50 });
+  assert.equal(balanceOf("customer_wallet:201"), 10000, "the customer gets the full amount, fee or not");
+  assert.equal(balanceOf("nomba_balance") > 0, true);
+});
+
+test("walletFunded still balances when the fee equals or exceeds the amount credited", () => {
+  customerWallet(202);
+  const before = balanceOf("nomba_balance");
+  walletFunded({ customerId: 202, transactionId: "wf-2", amountKobo: 100, feeKobo: 100 });
+  assert.equal(balanceOf("customer_wallet:202"), 100);
+  assert.equal(balanceOf("nomba_balance"), before, "fee equal to the amount: no net change to nomba_balance");
+
+  customerWallet(203);
+  const beforeOver = balanceOf("nomba_balance");
+  walletFunded({ customerId: 203, transactionId: "wf-3", amountKobo: 100, feeKobo: 150 });
+  assert.equal(balanceOf("customer_wallet:203"), 100);
+  assert.equal(balanceOf("nomba_balance"), beforeOver - 50, "fee bigger than the amount: nomba_balance drops by the difference");
+});
+
+test("a card sale, refund and bill settlement each move nomba_balance the right way", () => {
+  const before = balanceOf("nomba_balance");
+  cardSale({ reference: "order-1", amountKobo: 2000, description: "test sale" });
+  assert.equal(balanceOf("nomba_balance"), before + 2000);
+
+  cardRefund({ reference: "order-1:refund", amountKobo: 500 });
+  assert.equal(balanceOf("nomba_balance"), before + 1500);
+
+  billSettled({ merchantTxRef: "bill-1", amountKobo: 300 });
+  assert.equal(balanceOf("nomba_balance"), before + 1200);
+});
+
+test("a rider payout's full lifecycle returns payouts_in_flight to zero", () => {
+  riderPayable(55);
+  deliveryEarned({ deliveryId: 900, riderId: 55, feeKobo: 1000 });
+  assert.equal(balanceOf("rider_payable:55"), 1000);
+
+  payoutSent({ ref: "payout-1", riderId: 55, amountKobo: 1000 });
+  assert.equal(balanceOf("rider_payable:55"), 0, "sent: no longer owed");
+  assert.equal(balanceOf("payouts_in_flight"), 1000);
+
+  payoutSettled({ ref: "payout-1", amountKobo: 1000 });
+  assert.equal(balanceOf("payouts_in_flight"), 0, "settled: back to zero, nothing stuck in flight");
+});
+
+test("a refunded payout goes back to owed, not vanished", () => {
+  riderPayable(56);
+  deliveryEarned({ deliveryId: 901, riderId: 56, feeKobo: 800 });
+  payoutSent({ ref: "payout-2", riderId: 56, amountKobo: 800 });
+
+  payoutRefunded({ ref: "payout-2", riderId: 56, amountKobo: 800 });
+  assert.equal(balanceOf("payouts_in_flight"), 0);
+  assert.equal(balanceOf("rider_payable:56"), 800, "the rider is owed again, since the payout never actually landed");
+});

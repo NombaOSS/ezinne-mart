@@ -102,8 +102,8 @@ async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   const credited = walletFunded({
     customerId: customer.id,
     transactionId: confirmed.id,
-    amountNaira: Number(confirmed.amount),
-    feeNaira: Number(confirmed.fixedCharge ?? 0),
+    amountKobo,
+    feeKobo: toKobo(Number(confirmed.fixedCharge ?? 0)),
   });
 
   console.log(

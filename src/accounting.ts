@@ -1,7 +1,6 @@
 // Posting rules: every business event that moves money, and how it is recorded.
 // Every rule is balanced: total debits equal total credits.
 import { customerWallet, post, riderPayable } from "./ledger.js";
-import { toKobo } from "./money.js";
 
 // ---------- Money in ----------
 
@@ -10,23 +9,25 @@ import { toKobo } from "./money.js";
 export function walletFunded({
   customerId,
   transactionId,
-  amountNaira,
-  feeNaira = 0,
+  amountKobo,
+  feeKobo = 0,
 }: {
   customerId: number;
   transactionId: string;
-  amountNaira: number;
-  feeNaira?: number;
+  amountKobo: number;
+  feeKobo?: number;
 }): boolean {
-  const amount = toKobo(amountNaira);
-  const fee = toKobo(feeNaira);
+  // Nomba's fee can equal or exceed what it actually passed through to our balance; every
+  // entry must stay positive, so the direction of the nomba_balance entry flips accordingly.
+  const net = amountKobo - feeKobo;
   return post({
     reference: transactionId,
     description: "Wallet funded by bank transfer",
     entries: [
-      { account: "nomba_balance", debit: amount - fee },
-      ...(fee > 0 ? [{ account: "nomba_fees", debit: fee }] : []),
-      { account: customerWallet(customerId), credit: amount },
+      ...(net > 0 ? [{ account: "nomba_balance", debit: net }] : []),
+      ...(net < 0 ? [{ account: "nomba_balance", credit: -net }] : []),
+      ...(feeKobo > 0 ? [{ account: "nomba_fees", debit: feeKobo }] : []),
+      { account: customerWallet(customerId), credit: amountKobo },
     ],
   });
 }

@@ -2,7 +2,7 @@ import { atomically, db, row } from "./db.js";
 import { balanceOf as ledgerBalance, customerWallet, post } from "./ledger.js";
 
 // Every movement in or out of a wallet has another side. This is where it goes.
-function contraAccount(reason: string): string {
+export function contraAccount(reason: string): string {
   if (reason === "wallet_funding") return "nomba_balance"; // No fee recorded this way; see accounting.walletFunded.
   if (reason === "order") return "sales_revenue"; // Customer paid for groceries from the wallet.
   if (reason === "order_refund") return "sales_refunds"; // Ezinne Mart gave money back.

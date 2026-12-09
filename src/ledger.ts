@@ -1,7 +1,4 @@
-import { db, row } from "./db.js";
-
-// Make SQLite enforce that every entry points at a real account.
-db.exec("PRAGMA foreign_keys = ON");
+import { atomically, db, row } from "./db.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS ledger_accounts (
@@ -125,17 +122,12 @@ export function post({ reference, description, entries }: PostParams): boolean {
   }
   if (debits !== credits || debits === 0) throw new UnbalancedTransactionError(debits, credits);
 
-  // A savepoint works on its own or inside a caller's transaction.
-  db.exec("SAVEPOINT ledger_post");
-  try {
+  return atomically(() => {
     const tx = db
       .prepare("INSERT INTO ledger_transactions (reference, description) VALUES (?, ?) ON CONFLICT(reference) DO NOTHING")
       .run(reference, description);
 
-    if (tx.changes === 0) {
-      db.exec("RELEASE ledger_post");
-      return false;
-    }
+    if (tx.changes === 0) return false;
 
     const insert = db.prepare(
       "INSERT INTO ledger_entries (transaction_id, account_code, direction, amount_kobo) VALUES (?, ?, ?, ?)"
@@ -144,13 +136,8 @@ export function post({ reference, description, entries }: PostParams): boolean {
       insert.run(tx.lastInsertRowid, entry.account, entry.debit ? "debit" : "credit", entry.debit ?? entry.credit!);
     }
 
-    db.exec("RELEASE ledger_post");
     return true;
-  } catch (error) {
-    db.exec("ROLLBACK TO ledger_post");
-    db.exec("RELEASE ledger_post");
-    throw error;
-  }
+  });
 }
 
 // ---------- Reading ----------

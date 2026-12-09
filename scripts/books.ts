@@ -1,5 +1,5 @@
 import { formatNaira } from "../src/money.js";
-import { balanceOf, trialBalance, type AccountType } from "../src/ledger.js";
+import { trialBalance, type AccountType } from "../src/ledger.js";
 
 const rows = trialBalance();
 const totals: Record<AccountType, number> = { asset: 0, liability: 0, revenue: 0, expense: 0 };
@@ -8,7 +8,7 @@ let credits = 0;
 
 console.log("Account                               Debits          Credits         Balance");
 for (const row of rows) {
-  const balance = balanceOf(row.code);
+  const balance = row.normal_balance === "debit" ? row.debits - row.credits : row.credits - row.debits;
   totals[row.type] += row.type === "revenue" && row.normal_balance === "debit" ? -balance : balance;
   debits += row.debits;
   credits += row.credits;
