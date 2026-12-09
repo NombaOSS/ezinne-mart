@@ -3,6 +3,7 @@ import { verifyWebhook } from "@nomba/node-sdk";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
 import type { NombaEvent } from "./events.js";
+import type { SubscriptionRow } from "./subscriptions.js";
 
 // An empty secret would make verifyWebhook accept anything signed with an empty HMAC key, so
 // anyone could forge a webhook and credit their own wallet. Refuse to start instead.
@@ -27,6 +28,22 @@ app.get("/orders/:reference", (req, res) => {
     CANCELLED: "This order was cancelled.",
   };
   res.send(messages[order.status] ?? `Order status: ${order.status}`);
+});
+
+// Where Nomba Checkout sends a customer after paying (or declining) the first subscription charge.
+app.get("/subscriptions/:id", (req, res) => {
+  const sub = row<Pick<SubscriptionRow, "status" | "basket"> | undefined>(
+    db.prepare("SELECT status, basket FROM subscriptions WHERE id = ?").get(req.params.id)
+  );
+  if (!sub) return res.status(404).send("Subscription not found");
+
+  const messages: Record<string, string> = {
+    AWAITING_FIRST_PAYMENT: "We're confirming your card. Refresh in a few seconds.",
+    ACTIVE: `Your ${sub.basket} subscription is active.`,
+    AWAITING_OTP: "Enter the OTP your bank sent to approve this charge.",
+    PAUSED: "This subscription is paused after repeated declines.",
+  };
+  res.send(messages[sub.status] ?? `Subscription status: ${sub.status}`);
 });
 
 app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb" }), async (req, res) => {
