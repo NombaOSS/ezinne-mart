@@ -89,7 +89,7 @@ CI installs each app with `npm ci --ignore-scripts` on Node 22 and 24, then runs
 
 ## Credentials
 
-The code reads Nomba credentials from environment variables. Use **sandbox** credentials from the Nomba dashboard, and never commit a `.env` file, real keys or account IDs. CI never has access to Nomba credentials.
+The code reads Nomba credentials from environment variables. Use **sandbox** credentials from the Nomba dashboard, and never commit a `.env` file, real keys or account IDs. The `ci` job (every push and PR) never has access to Nomba credentials; the `contract` job (nightly and on-demand only) injects `NOMBA_SANDBOX_*` secrets to run the real-sandbox contract tests.
 
 ## Contributing
 
