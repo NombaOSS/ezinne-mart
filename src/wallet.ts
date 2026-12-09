@@ -1,10 +1,14 @@
 import { atomically, db, row } from "./db.js";
+import { balanceOf as ledgerBalance, customerWallet, post } from "./ledger.js";
 
-const insertEntry = db.prepare(`
-  INSERT INTO wallet_entries (customer_id, amount_kobo, reason, reference)
-  VALUES (?, ?, ?, ?)
-  ON CONFLICT(reference) DO NOTHING
-`);
+// Every movement in or out of a wallet has another side. This is where it goes.
+function contraAccount(reason: string): string {
+  if (reason === "wallet_funding") return "nomba_balance"; // No fee recorded this way; see accounting.walletFunded.
+  if (reason === "order") return "sales_revenue"; // Customer paid for groceries from the wallet.
+  if (reason === "order_refund") return "sales_refunds"; // Ezinne Mart gave money back.
+  if (reason.startsWith("bill:") || reason.startsWith("refund:")) return "bills_in_flight"; // Sent to Nomba, or returned.
+  throw new Error(`No ledger account for wallet movement "${reason}"`);
+}
 
 export class InsufficientFundsError extends Error {
   constructor(balanceKobo: number, amountKobo: number) {
@@ -20,17 +24,20 @@ function assertPositiveKobo(amountKobo: number): void {
 }
 
 export function balanceOf(customerId: number): number {
-  const result = row<{ balance: number }>(
-    db.prepare("SELECT COALESCE(SUM(amount_kobo), 0) AS balance FROM wallet_entries WHERE customer_id = ?").get(customerId)
-  );
-  return result.balance;
+  return ledgerBalance(`customer_wallet:${customerId}`);
 }
 
 // Returns true if the wallet was credited, false if this reference was already used.
 export function credit(customerId: number, amountKobo: number, reason: string, reference: string): boolean {
   assertPositiveKobo(amountKobo);
-  const result = insertEntry.run(customerId, amountKobo, reason, reference);
-  return result.changes === 1;
+  return post({
+    reference,
+    description: reason,
+    entries: [
+      { account: contraAccount(reason), debit: amountKobo },
+      { account: customerWallet(customerId), credit: amountKobo },
+    ],
+  });
 }
 
 // Throws InsufficientFundsError if the customer cannot cover the amount. Returns false, without
@@ -40,7 +47,7 @@ export function debit(customerId: number, amountKobo: number, reason: string, re
   assertPositiveKobo(amountKobo);
   return atomically(() => {
     const existing = row<{ id: number } | undefined>(
-      db.prepare("SELECT id FROM wallet_entries WHERE reference = ?").get(reference)
+      db.prepare("SELECT id FROM ledger_transactions WHERE reference = ?").get(reference)
     );
     if (existing) return false;
 
@@ -48,7 +55,13 @@ export function debit(customerId: number, amountKobo: number, reason: string, re
     if (balance < amountKobo) {
       throw new InsufficientFundsError(balance, amountKobo);
     }
-    const result = insertEntry.run(customerId, -amountKobo, reason, reference);
-    return result.changes === 1;
+    return post({
+      reference,
+      description: reason,
+      entries: [
+        { account: customerWallet(customerId), debit: amountKobo },
+        { account: contraAccount(reason), credit: amountKobo },
+      ],
+    });
   }, { immediate: true });
 }

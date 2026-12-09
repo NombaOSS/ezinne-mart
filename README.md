@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Deep dive 1: Idempotency End to End — Paying Riders Without Paying Twice.** Ezinne Mart now pays its delivery riders daily via `nomba.transfers.bankTransfer`. `src/payouts.ts` derives every payout's `merchantTxRef` from the rider and day it's for (never a random id), claims each payout with a compare-and-set before sending so two workers never race, names every outcome Nomba can return (success, pending, unknown, a definite failure, or never-sent), and resolves anything unsure by requerying Nomba's own record rather than guessing — resending only when Nomba has no record at all, and always with the same reference.
+**Deep dive 2: From a Wallet Table to a Double-Entry Ledger.** The beginner series' single `wallet_entries` table is replaced by `src/ledger.ts`, a real double-entry ledger (accounts, immutable transactions, enforced foreign keys, debits always equal credits) with a chart of accounts and one posting-rule function per business event in `src/accounting.ts`. `credit`/`debit`/`balanceOf` in `src/wallet.ts` keep their exact signatures, so every earlier caller is unchanged; `scripts/migrate-wallets-to-ledger.ts` moves existing balances across and checks every one still matches. `scripts/books.ts` prints the whole business's trial balance and proves `Assets = Liabilities + Profit`.
 
 ## Running it
 
@@ -46,6 +46,8 @@ npx tsx --env-file=.env scripts/payouts.ts delivery <riderId> <fee> <YYYY-MM-DD>
 npx tsx --env-file=.env scripts/payouts.ts run <YYYY-MM-DD>   # pay a closed day, e.g. yesterday
 npx tsx --env-file=.env scripts/payouts.ts resolve            # run every few minutes
 npx tsx --env-file=.env scripts/payouts.ts
+npx tsx --env-file=.env scripts/migrate-wallets-to-ledger.ts   # one-off, safe to run twice
+npx tsx --env-file=.env scripts/books.ts                       # trial balance for the whole business
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.

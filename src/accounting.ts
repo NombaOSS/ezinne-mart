@@ -1,0 +1,153 @@
+// Posting rules: every business event that moves money, and how it is recorded.
+// Every rule is balanced: total debits equal total credits.
+import { customerWallet, post, riderPayable } from "./ledger.js";
+import { toKobo } from "./money.js";
+
+// ---------- Money in ----------
+
+// A customer transfers money to their virtual account. Nomba keeps its fee,
+// Ezinne Mart absorbs it, and the customer's wallet gets the full amount.
+export function walletFunded({
+  customerId,
+  transactionId,
+  amountNaira,
+  feeNaira = 0,
+}: {
+  customerId: number;
+  transactionId: string;
+  amountNaira: number;
+  feeNaira?: number;
+}): boolean {
+  const amount = toKobo(amountNaira);
+  const fee = toKobo(feeNaira);
+  return post({
+    reference: transactionId,
+    description: "Wallet funded by bank transfer",
+    entries: [
+      { account: "nomba_balance", debit: amount - fee },
+      ...(fee > 0 ? [{ account: "nomba_fees", debit: fee }] : []),
+      { account: customerWallet(customerId), credit: amount },
+    ],
+  });
+}
+
+// A card, terminal or subscription payment for groceries lands in Ezinne Mart's Nomba account.
+export function cardSale({
+  reference,
+  amountKobo,
+  description,
+}: {
+  reference: string;
+  amountKobo: number;
+  description: string;
+}): boolean {
+  return post({
+    reference: `${reference}:paid`,
+    description,
+    entries: [
+      { account: "nomba_balance", debit: amountKobo },
+      { account: "sales_revenue", credit: amountKobo },
+    ],
+  });
+}
+
+// ---------- Money out ----------
+
+// Nomba confirms a bill purchase. The money leaves Ezinne Mart's Nomba account.
+export function billSettled({ merchantTxRef, amountKobo }: { merchantTxRef: string; amountKobo: number }): boolean {
+  return post({
+    reference: `${merchantTxRef}:settled`,
+    description: "Bill payment confirmed",
+    entries: [
+      { account: "bills_in_flight", debit: amountKobo },
+      { account: "nomba_balance", credit: amountKobo },
+    ],
+  });
+}
+
+// A card order is refunded through Nomba.
+export function cardRefund({ reference, amountKobo }: { reference: string; amountKobo: number }): boolean {
+  return post({
+    reference,
+    description: "Card order refunded",
+    entries: [
+      { account: "sales_refunds", debit: amountKobo },
+      { account: "nomba_balance", credit: amountKobo },
+    ],
+  });
+}
+
+// ---------- Riders ----------
+
+// A rider completes a delivery. Ezinne Mart owes them the fee from this moment.
+export function deliveryEarned({
+  deliveryId,
+  riderId,
+  feeKobo,
+}: {
+  deliveryId: number;
+  riderId: number;
+  feeKobo: number;
+}): boolean {
+  return post({
+    reference: `delivery:${deliveryId}`,
+    description: `Delivery #${deliveryId}`,
+    entries: [
+      { account: "delivery_costs", debit: feeKobo },
+      { account: riderPayable(riderId), credit: feeKobo },
+    ],
+  });
+}
+
+// The daily payout is created and sent. Still owed, but now "on its way".
+export function payoutSent({ ref, riderId, amountKobo }: { ref: string; riderId: number; amountKobo: number }): boolean {
+  return post({
+    reference: `${ref}:sent`,
+    description: "Rider payout sent",
+    entries: [
+      { account: riderPayable(riderId), debit: amountKobo },
+      { account: "payouts_in_flight", credit: amountKobo },
+    ],
+  });
+}
+
+// Nomba confirms the payout. The money, plus Nomba's transfer fee, leaves the Nomba account.
+export function payoutSettled({
+  ref,
+  amountKobo,
+  feeKobo = 0,
+}: {
+  ref: string;
+  amountKobo: number;
+  feeKobo?: number;
+}): boolean {
+  return post({
+    reference: `${ref}:settled`,
+    description: "Rider payout confirmed",
+    entries: [
+      { account: "payouts_in_flight", debit: amountKobo },
+      ...(feeKobo > 0 ? [{ account: "nomba_fees", debit: feeKobo }] : []),
+      { account: "nomba_balance", credit: amountKobo + feeKobo },
+    ],
+  });
+}
+
+// Nomba refunds the payout. The money never left, and the rider is owed again.
+export function payoutRefunded({
+  ref,
+  riderId,
+  amountKobo,
+}: {
+  ref: string;
+  riderId: number;
+  amountKobo: number;
+}): boolean {
+  return post({
+    reference: `${ref}:refunded`,
+    description: "Rider payout refunded by Nomba",
+    entries: [
+      { account: "payouts_in_flight", debit: amountKobo },
+      { account: riderPayable(riderId), credit: amountKobo },
+    ],
+  });
+}

@@ -6,6 +6,7 @@ import type {
   Network,
   OutcomeHandlers,
 } from "@nomba/node-sdk";
+import { billSettled } from "./accounting.js";
 import { atomically, db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -44,17 +45,26 @@ const setStatusIfInFlight = db.prepare(
 );
 
 export function markBillSucceeded(merchantTxRef: string, details?: unknown): void {
-  setStatusIfInFlight.run("SUCCESS", JSON.stringify(details ?? null), merchantTxRef);
+  const purchase = row<BillPurchaseRow>(
+    db.prepare("SELECT * FROM bill_purchases WHERE merchant_tx_ref = ?").get(merchantTxRef)
+  );
+  atomically(() => {
+    const result = setStatusIfInFlight.run("SUCCESS", JSON.stringify(details ?? null), merchantTxRef);
+    if (result.changes !== 1) return; // Already resolved; don't book it twice.
+    billSettled({ merchantTxRef, amountKobo: purchase.amount_kobo });
+  });
 }
 
 export function markBillFailed(merchantTxRef: string, reason: string): void {
   const purchase = row<BillPurchaseRow>(
     db.prepare("SELECT * FROM bill_purchases WHERE merchant_tx_ref = ?").get(merchantTxRef)
   );
-  const result = setStatusIfInFlight.run("FAILED", JSON.stringify({ reason }), merchantTxRef);
-  if (result.changes !== 1) return; // Already resolved; don't refund a purchase that's settled.
-  // Give the customer their money back. The reference makes this safe to run twice.
-  credit(purchase.customer_id, purchase.amount_kobo, `refund:${purchase.product}`, `${merchantTxRef}:refund`);
+  atomically(() => {
+    const result = setStatusIfInFlight.run("FAILED", JSON.stringify({ reason }), merchantTxRef);
+    if (result.changes !== 1) return; // Already resolved; don't refund a purchase that's settled.
+    // Give the customer their money back. The reference makes this safe to run twice.
+    credit(purchase.customer_id, purchase.amount_kobo, `refund:${purchase.product}`, `${merchantTxRef}:refund`);
+  });
 }
 
 export type BillOutcome<T> =

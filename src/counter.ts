@@ -1,5 +1,6 @@
 import { NombaError } from "@nomba/node-sdk";
-import { db, row } from "./db.js";
+import { cardSale } from "./accounting.js";
+import { atomically, db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
 import { isFinalFailure } from "./transaction-status.js";
@@ -24,6 +25,14 @@ export interface CounterSaleRow {
 
 const setStatus = db.prepare("UPDATE counter_sales SET status = ? WHERE merchant_tx_ref = ?");
 
+function markPaid(merchantTxRef: string): void {
+  const sale = row<CounterSaleRow>(db.prepare("SELECT * FROM counter_sales WHERE merchant_tx_ref = ?").get(merchantTxRef));
+  atomically(() => {
+    setStatus.run("PAID", merchantTxRef);
+    cardSale({ reference: merchantTxRef, amountKobo: sale.amount_kobo, description: "In-store card sale" });
+  });
+}
+
 // Sends the amount to the terminal so the cashier doesn't have to type it.
 export async function startCounterSale({ terminalId, amount }: { terminalId: string; amount: number }): Promise<string> {
   const merchantTxRef = `ezm-counter-${crypto.randomUUID()}`;
@@ -37,7 +46,7 @@ export async function startCounterSale({ terminalId, amount }: { terminalId: str
     {
       // "completed" straight away is rare: usually the customer still has to tap or insert a card.
       onSuccess: () => {
-        setStatus.run("PAID", merchantTxRef);
+        markPaid(merchantTxRef);
       },
       onPending: () => {}, // Still waiting for the card. We confirm below.
       onFailed: () => {
@@ -69,7 +78,7 @@ export async function checkCounterSale(merchantTxRef: string): Promise<CounterSa
     if (toKobo(transaction.amount) !== sale.amount_kobo) {
       throw new Error(`Amount mismatch on ${merchantTxRef}: expected ${sale.amount_kobo} kobo`);
     }
-    setStatus.run("PAID", merchantTxRef);
+    markPaid(merchantTxRef);
     return "PAID";
   }
 
