@@ -1,5 +1,5 @@
 import { isPending, NombaError, TokenError } from "@nomba/node-sdk";
-import { db, row } from "./db.js";
+import { atomically, db, row } from "./db.js";
 import { formatNaira, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
 
@@ -68,47 +68,73 @@ export async function addRider({
   bankCode: string;
 }): Promise<{ id: number; accountName: string }> {
   const account = await nomba.transfers.lookupBankAccount({ accountNumber, bankCode });
+  if (!account.accountName) {
+    throw new Error(`Could not confirm an account name for ${accountNumber}/${bankCode}: refusing to add this rider`);
+  }
   const { lastInsertRowid } = db
     .prepare("INSERT INTO riders (name, account_number, bank_code, account_name) VALUES (?, ?, ?, ?)")
-    .run(name, accountNumber, bankCode, account.accountName ?? name);
-  return { id: Number(lastInsertRowid), accountName: account.accountName ?? name };
+    .run(name, accountNumber, bankCode, account.accountName);
+  return { id: Number(lastInsertRowid), accountName: account.accountName };
 }
 
-// One payout per rider per day. The reference is derived from that intent,
-// so running this twice for the same day can never create a second payout.
+// One payout per rider per day. The reference is derived from that intent, so running this
+// twice for the same day can never create a second payout for the deliveries it already saw.
 export function createDailyPayouts(date: string): string[] {
-  const owed = row<{ rider_id: number; amount_kobo: number }[]>(
-    db
-      .prepare(
-        `SELECT rider_id, SUM(fee_kobo) AS amount_kobo FROM deliveries
-         WHERE delivered_on = ? AND payout_ref IS NULL GROUP BY rider_id`
-      )
-      .all(date)
-  );
+  return atomically(() => {
+    // The SELECT and every write below are one transaction: a delivery written by another
+    // process mid-run can no longer be tagged as paid without being counted, and deliveries are
+    // tagged by id, not by a broad "this rider, this day, still unpaid" WHERE that could also
+    // catch a delivery inserted after this SELECT ran.
+    const owed = row<{ id: number; rider_id: number; fee_kobo: number }[]>(
+      db.prepare("SELECT id, rider_id, fee_kobo FROM deliveries WHERE delivered_on = ? AND payout_ref IS NULL").all(date)
+    );
 
-  const created: string[] = [];
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    for (const { rider_id, amount_kobo } of owed) {
-      const ref = `ezm-payout-r${rider_id}-${date}`;
-      const inserted = db
-        .prepare(
-          "INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES (?, ?, ?, 'CREATED') ON CONFLICT DO NOTHING"
-        )
-        .run(ref, rider_id, amount_kobo);
-      if (inserted.changes === 1) {
-        db.prepare(
-          "UPDATE deliveries SET payout_ref = ? WHERE rider_id = ? AND delivered_on = ? AND payout_ref IS NULL"
-        ).run(ref, rider_id, date);
-        created.push(ref);
-      }
+    const byRider = new Map<number, { amountKobo: number; ids: number[] }>();
+    for (const delivery of owed) {
+      const entry = byRider.get(delivery.rider_id) ?? { amountKobo: 0, ids: [] };
+      entry.amountKobo += delivery.fee_kobo;
+      entry.ids.push(delivery.id);
+      byRider.set(delivery.rider_id, entry);
     }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-  return created;
+
+    const created: string[] = [];
+    for (const [riderId, { amountKobo, ids }] of byRider) {
+      const ref = `ezm-payout-r${riderId}-${date}`;
+      const existing = row<Pick<PayoutRow, "status"> | undefined>(
+        db.prepare("SELECT status FROM payouts WHERE merchant_tx_ref = ?").get(ref)
+      );
+
+      if (!existing) {
+        db.prepare("INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES (?, ?, ?, 'CREATED')").run(
+          ref,
+          riderId,
+          amountKobo
+        );
+        created.push(ref);
+      } else if (existing.status === "CREATED") {
+        // Not sent yet: safe to fold a late delivery straight into the same payout.
+        db.prepare("UPDATE payouts SET amount_kobo = amount_kobo + ? WHERE merchant_tx_ref = ?").run(amountKobo, ref);
+      } else {
+        // The day's payout already started moving. Roll the late delivery into a new payout
+        // instead of leaving it with a NULL payout_ref forever.
+        const lateCount = row<{ n: number }>(
+          db.prepare("SELECT COUNT(*) AS n FROM payouts WHERE merchant_tx_ref LIKE ?").get(`${ref}-late%`)
+        ).n;
+        const lateRef = `${ref}-late${lateCount + 1}`;
+        db.prepare("INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES (?, ?, ?, 'CREATED')").run(
+          lateRef,
+          riderId,
+          amountKobo
+        );
+        created.push(lateRef);
+        db.prepare(`UPDATE deliveries SET payout_ref = ? WHERE id IN (${ids.map(() => "?").join(",")})`).run(lateRef, ...ids);
+        continue;
+      }
+
+      db.prepare(`UPDATE deliveries SET payout_ref = ? WHERE id IN (${ids.map(() => "?").join(",")})`).run(ref, ...ids);
+    }
+    return created;
+  }, { immediate: true });
 }
 
 export async function sendPayout(ref: string): Promise<string | null> {
@@ -166,7 +192,15 @@ export async function sendPayout(ref: string): Promise<string | null> {
     return result as string;
   } catch (error) {
     if (error instanceof TokenError) {
-      // Never left our server. Safe to try again later with the same reference.
+      // Never left our server, so it's safe to try again with the same reference. But three
+      // TokenErrors in a row previously left the payout stranded in CREATED with
+      // attempts = MAX_ATTEMPTS: sendPayout refuses to claim it again (attempts < MAX_ATTEMPTS
+      // fails), and resolvePayouts never looks at CREATED rows either. Escalate instead.
+      const attempts = row<{ attempts: number }>(db.prepare("SELECT attempts FROM payouts WHERE merchant_tx_ref = ?").get(ref)).attempts;
+      if (attempts >= MAX_ATTEMPTS) {
+        setStatus(ref, "NEEDS_REVIEW", `Could not authenticate with Nomba after ${attempts} attempts: ${error.message}`);
+        return "NEEDS_REVIEW";
+      }
       setStatus(ref, "CREATED", error.message);
       return "CREATED";
     }
@@ -190,43 +224,63 @@ export async function resolvePayouts(): Promise<void> {
 
   for (const payout of unsure) {
     const ref = payout.merchant_tx_ref;
-    let transaction;
     try {
-      transaction = await nomba.requery.fetchParentTransaction({ merchantTxRef: ref });
+      await resolveOnePayout(payout);
     } catch (error) {
-      if (!(error instanceof NombaError) || error.status !== 404) throw error;
-
-      // Nomba has no record of it. Only resend if we never got any answer, and only after
-      // giving a slow request time to show up. Resend with the SAME reference.
-      const quietFor5Min = row<{ quiet: number }>(
-        db.prepare("SELECT updated_at < datetime('now', '-5 minutes') AS quiet FROM payouts WHERE merchant_tx_ref = ?").get(ref)
-      ).quiet;
-      if (payout.status === "PENDING" || !quietFor5Min) continue;
-
-      if (payout.attempts >= MAX_ATTEMPTS) {
-        setStatus(ref, "NEEDS_REVIEW", "Not found at Nomba after max attempts");
-        continue;
-      }
-      setStatus(ref, "CREATED", "Not found at Nomba, resending with the same reference");
-      console.log(`↻ ${ref}: ${await sendPayout(ref)}`);
-      continue;
+      // One bad payout (a network error, anything unexpected) must not stop every payout after
+      // it from being resolved this run.
+      console.error(`Failed to resolve ${ref}: ${error instanceof Error ? error.message : error}`);
     }
-
-    const status = transaction.status?.toUpperCase();
-    if (status === "SUCCESS") {
-      setStatus(ref, "SUCCESS");
-    } else if (status === "REFUND") {
-      // The money is back in our Nomba wallet. The rider is still owed, but paying again
-      // is a NEW payment with a NEW reference, after someone checks the account details.
-      setStatus(ref, "REFUNDED");
-    } else if (status === "CANCELLED") {
-      setStatus(ref, "NEEDS_REVIEW", "Cancelled by Nomba: contact support");
-    } else {
-      // PENDING_BILLING, PAYMENT_FAILED, REVERSED_BY_VENDOR: Nomba may still retry. Wait.
-      setStatus(ref, "PENDING", status ?? null);
-    }
-    console.log(`${ref}: ${status}`);
   }
+}
+
+async function resolveOnePayout(payout: PayoutRow): Promise<void> {
+  const ref = payout.merchant_tx_ref;
+  let transaction;
+  try {
+    transaction = await nomba.requery.fetchParentTransaction({ merchantTxRef: ref });
+  } catch (error) {
+    if (!(error instanceof NombaError) || error.status !== 404) throw error;
+
+    // Nomba has no record of it. Only resend if we never got any answer, and only after
+    // giving a slow request time to show up. Resend with the SAME reference.
+    const quietFor5Min = row<{ quiet: number }>(
+      db.prepare("SELECT updated_at < datetime('now', '-5 minutes') AS quiet FROM payouts WHERE merchant_tx_ref = ?").get(ref)
+    ).quiet;
+    if (payout.status === "PENDING" || !quietFor5Min) return;
+
+    if (payout.attempts >= MAX_ATTEMPTS) {
+      setStatus(ref, "NEEDS_REVIEW", "Not found at Nomba after max attempts");
+      return;
+    }
+    setStatus(ref, "CREATED", "Not found at Nomba, resending with the same reference");
+    console.log(`↻ ${ref}: ${await sendPayout(ref)}`);
+    return;
+  }
+
+  const status = transaction.status?.toUpperCase();
+  if (status === "SUCCESS") {
+    setStatus(ref, "SUCCESS");
+  } else if (status === "REFUND") {
+    // The money is back in our Nomba wallet. The rider is still owed, but paying again
+    // is a NEW payment with a NEW reference, after someone checks the account details.
+    setStatus(ref, "REFUNDED");
+  } else if (status === "CANCELLED") {
+    setStatus(ref, "NEEDS_REVIEW", "Cancelled by Nomba: contact support");
+  } else if (status === "PENDING_BILLING" || status === "PAYMENT_FAILED" || status === "REVERSED_BY_VENDOR") {
+    // Nomba may still retry these on its own. But without a limit, a payout stuck here is
+    // requeried forever with no human ever finding out. Escalate once we've seen enough of them.
+    if (payout.attempts >= MAX_ATTEMPTS) {
+      setStatus(ref, "NEEDS_REVIEW", `Stuck at ${status} after ${payout.attempts} checks`);
+    } else {
+      db.prepare(
+        "UPDATE payouts SET status = 'PENDING', attempts = attempts + 1, last_error = ?, updated_at = datetime('now') WHERE merchant_tx_ref = ?"
+      ).run(status, ref);
+    }
+  } else {
+    setStatus(ref, "PENDING", status ?? null); // Any other undocumented value: wait and see.
+  }
+  console.log(`${ref}: ${status}`);
 }
 
 export function describePayouts(): string[] {
