@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 7: How To Build Recurring Subscriptions With Saved Cards and Direct Debits.** A weekly basket subscription: the first charge goes through Nomba Checkout with `tokenizeCard: true` to save the card, later charges use `chargeTokenizedCard` against that saved token (handling the OTP-required and declined-card cases), and `scripts/direct-debit.ts` shows the bank-mandate alternative for recurring debits straight from a customer's account.
+**Deep dive 1: Idempotency End to End — Paying Riders Without Paying Twice.** Ezinne Mart now pays its delivery riders daily via `nomba.transfers.bankTransfer`. `src/payouts.ts` derives every payout's `merchantTxRef` from the rider and day it's for (never a random id), claims each payout with a compare-and-set before sending so two workers never race, names every outcome Nomba can return (success, pending, unknown, a definite failure, or never-sent), and resolves anything unsure by requerying Nomba's own record rather than guessing — resending only when Nomba has no record at all, and always with the same reference.
 
 ## Running it
 
@@ -41,6 +41,11 @@ npx tsx --env-file=.env scripts/direct-debit.ts create <customerEmail> "<custome
 npx tsx --env-file=.env scripts/direct-debit.ts status <mandateId>
 npx tsx --env-file=.env scripts/direct-debit.ts debit <mandateId> <amount>
 npx tsx --env-file=.env scripts/direct-debit.ts
+npx tsx --env-file=.env scripts/payouts.ts add-rider "Rider Name" <accountNumber> <bankCode>
+npx tsx --env-file=.env scripts/payouts.ts delivery <riderId> <fee> <YYYY-MM-DD>
+npx tsx --env-file=.env scripts/payouts.ts run <YYYY-MM-DD>   # pay a closed day, e.g. yesterday
+npx tsx --env-file=.env scripts/payouts.ts resolve            # run every few minutes
+npx tsx --env-file=.env scripts/payouts.ts
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
