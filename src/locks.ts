@@ -49,6 +49,9 @@ export async function withLock<T>(
 }
 
 // For scheduled jobs: if another instance is already running it, don't wait, just skip.
+// ponytail: no heartbeat or fencing, so a job over ttlMs loses exclusivity silently, and a
+// script that calls process.exit() skips the finally and holds the lock until ttlMs anyway.
+// Upgrade path if that bites: renew the lock's expiry partway through a long-running fn.
 export async function runExclusive<T>(
   name: string,
   fn: () => Promise<T>,

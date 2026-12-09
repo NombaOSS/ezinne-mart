@@ -13,7 +13,9 @@ try {
     process.argv = [process.argv[0]!, new URL(`./${script}.js`, import.meta.url).pathname, ...args];
     await import(`./${script}.js`);
   });
-  log(outcome.skipped ? "job_skipped" : "job_finished", { job: script, args, durationMs: Date.now() - started });
+  // A script can fail by setting process.exitCode instead of throwing: that's still a failure.
+  const event = outcome.skipped ? "job_skipped" : process.exitCode ? "job_failed" : "job_finished";
+  log(event, { job: script, args, durationMs: Date.now() - started });
 } catch (error) {
   log("job_failed", { job: script, args, durationMs: Date.now() - started, message: (error as Error).message });
   process.exitCode = 1;
