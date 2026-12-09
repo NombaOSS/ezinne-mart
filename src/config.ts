@@ -15,11 +15,23 @@ if (!["sandbox", "production"].includes(environment)) {
   problems.push(`NOMBA_ENVIRONMENT must be "sandbox" or "production", not "${environment}"`);
 }
 
+// NOMBA_WEBHOOK_SECRETS="current,previous" accepts either while a rotation is in flight.
+const webhookSecrets = (process.env.NOMBA_WEBHOOK_SECRETS ?? process.env.NOMBA_WEBHOOK_SECRET ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+if (webhookSecrets.length === 0) {
+  problems.push("NOMBA_WEBHOOK_SECRETS (or NOMBA_WEBHOOK_SECRET) must be set to at least one signing key");
+}
+
 export const config = Object.freeze({
   environment: environment as "sandbox" | "production",
   clientId: required("NOMBA_CLIENT_ID"),
   clientSecret: required("NOMBA_CLIENT_SECRET"),
   accountId: required("NOMBA_ACCOUNT_ID", (v) => /^[0-9a-f-]{8,}$/i.test(v), "doesn't look like an account ID"),
+  webhookSecrets,
+  databasePath: process.env.DATABASE_PATH?.trim() || "ezinne-mart.db",
+  port: Number(process.env.PORT?.trim() || 3000),
   // Only needed for Checkout return pages, and must be HTTPS when real customers use it.
   appUrl:
     environment === "production"

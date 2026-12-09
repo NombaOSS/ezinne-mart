@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
+import { config } from "./config.js";
 
-export const db = new DatabaseSync(process.env.DATABASE_PATH ?? "ezinne-mart.db");
+export const db = new DatabaseSync(config.databasePath);
 
 // Enforced here, not in whichever module happens to declare a REFERENCES column, so it's on
 // regardless of import order.

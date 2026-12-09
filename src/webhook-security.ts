@@ -1,15 +1,8 @@
 import { verifyWebhook } from "@nomba/node-sdk";
+import { config } from "./config.js";
 
-// NOMBA_WEBHOOK_SECRETS="current,previous" accepts either while a rotation is in flight.
-// Fail at import time rather than quietly accepting every webhook as unverified.
-const secrets = (process.env.NOMBA_WEBHOOK_SECRETS ?? process.env.NOMBA_WEBHOOK_SECRET ?? "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
-
-if (secrets.length === 0) {
-  throw new Error("NOMBA_WEBHOOK_SECRETS (or NOMBA_WEBHOOK_SECRET) must be set to at least one signing key");
-}
+// Importing config.js above already fails fast if no webhook secret is configured.
+const secrets = config.webhookSecrets;
 
 const TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000;
 
