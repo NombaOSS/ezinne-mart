@@ -23,9 +23,11 @@
     "node": ">=22.13"
   },
   "dependencies": {
-    "@nomba/node-sdk": "^0.6.1"
+    "@nomba/node-sdk": "^0.6.1",
+    "express": "^5.3.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

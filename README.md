@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 1: How To Make Your First Successful Nomba API Call in the Sandbox.** Connects to Nomba with the SDK, checks the sandbox balance, creates a customer's virtual account, and lists its payments.
+**Part 2: How To Give Each Customer a Dedicated Virtual Account.** Adds a SQLite-backed customer table and wallet ledger, an onboarding script that's safe to re-run, and a webhook server that credits a customer's wallet the moment a transfer lands.
 
 ## Running it
 
@@ -18,6 +18,9 @@ cp .env.example .env   # fill in your sandbox credentials
 npx tsx --env-file=.env scripts/check-balance.ts
 npx tsx --env-file=.env scripts/create-customer-account.ts
 npx tsx --env-file=.env scripts/check-payments.ts <accountNumber>
+npx tsx --env-file=.env scripts/add-customer.ts "Full Name" email@example.com
+npx tsx --env-file=.env src/server.ts   # needs a tunnel (ngrok) to receive real webhooks
+npx tsx --env-file=.env scripts/wallet.ts <customerId>
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
