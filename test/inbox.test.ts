@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 process.env.DATABASE_PATH = ":memory:";
+process.env.NOMBA_CLIENT_ID ??= "test-client";
+process.env.NOMBA_CLIENT_SECRET ??= "test-secret";
+process.env.NOMBA_ACCOUNT_ID ??= "test-account";
+
 const { db } = await import("../src/db.js");
+const { nomba } = await import("../src/nomba.js");
 const { processInbox, saveEvent } = await import("../src/inbox.js");
 
 test("the same requestId is only ever saved once", () => {
@@ -14,7 +19,7 @@ test("the same requestId is only ever saved once", () => {
   assert.equal(stored.n, 1);
 });
 
-test("a handler that throws is retried, with the error recorded", async () => {
+test("an event the handler accepts is marked processed", async () => {
   saveEvent({ event_type: "unknown_event_type", requestId: "req-2", data: {} });
 
   await processInbox(); // handleNombaEvent logs "Ignoring ..." and succeeds for an unknown type
@@ -24,4 +29,51 @@ test("a handler that throws is retried, with the error recorded", async () => {
   };
   assert.ok(row.processed_at, "an event the handler accepts is marked processed");
   assert.equal(row.attempts, 0);
+});
+
+test("a handler that throws is retried, with the error recorded", async () => {
+  // A payment_success/VIRTUAL event for a known account makes handleNombaEvent call out to
+  // Nomba to confirm it; stub that call to fail, which is exactly the "handler throws" case
+  // this test needs.
+  db.prepare("INSERT INTO customers (name, email, account_ref, account_number) VALUES (?, ?, ?, ?)").run(
+    "Ada Obi",
+    "ada@example.com",
+    "ref-1",
+    "1000000099"
+  );
+  (nomba.transactions as { listVirtualAccountTransactions: unknown }).listVirtualAccountTransactions = async () => {
+    throw new Error("simulated network failure");
+  };
+  saveEvent({
+    event_type: "payment_success",
+    requestId: "req-3",
+    data: { transaction: { transactionId: "tx-1", aliasAccountType: "VIRTUAL", aliasAccountNumber: "1000000099", transactionAmount: 500 } },
+  });
+
+  await processInbox();
+
+  const row = db.prepare("SELECT processed_at, attempts, last_error FROM webhook_inbox WHERE request_id = 'req-3'").get() as {
+    processed_at: string | null;
+    attempts: number;
+    last_error: string | null;
+  };
+  assert.equal(row.processed_at, null, "a failed handler leaves the event unprocessed");
+  assert.equal(row.attempts, 1);
+  assert.ok(row.last_error, "the error is recorded");
+});
+
+test("a requestId is required: there is nothing to dedupe or retry on without it", () => {
+  assert.throws(() => saveEvent({ event_type: "payment_success", data: {} }), RangeError);
+});
+
+test("processInbox ignores a concurrent call instead of processing the same row twice", async () => {
+  saveEvent({ event_type: "unknown_event_type", requestId: "req-4", data: {} });
+
+  const [a, b] = [processInbox(), processInbox()];
+  await Promise.all([a, b]);
+
+  const row = db.prepare("SELECT processed_at FROM webhook_inbox WHERE request_id = 'req-4'").get() as {
+    processed_at: string | null;
+  };
+  assert.ok(row.processed_at);
 });

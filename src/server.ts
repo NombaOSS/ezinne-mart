@@ -25,17 +25,23 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   }
 
   // 1. Save it. 2. Say thank you. 3. Do the work after Nomba has hung up.
-  const isNew = saveEvent(JSON.parse(req.body.toString("utf8")) as NombaEvent);
+  let isNew: boolean;
+  try {
+    isNew = saveEvent(JSON.parse(req.body.toString("utf8")) as NombaEvent);
+  } catch (error) {
+    console.error("Rejected webhook: could not save it", error);
+    return res.sendStatus(400);
+  }
   res.sendStatus(200);
 
-  if (isNew) setImmediate(processInbox);
+  if (isNew) setImmediate(() => processInbox().catch((error) => console.error("processInbox failed:", error)));
 });
 
 // Retry anything that failed, every 30 seconds.
-setInterval(processInbox, 30_000);
+setInterval(() => processInbox().catch((error) => console.error("processInbox failed:", error)), 30_000);
 
 const port = process.env.PORT ?? 3000;
 app.listen(port, () => {
   console.log(`Ezinne Mart is listening on http://localhost:${port}`);
-  processInbox(); // Catch up on anything saved before a restart.
+  processInbox().catch((error) => console.error("processInbox failed:", error)); // Catch up on anything saved before a restart.
 });

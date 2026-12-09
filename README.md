@@ -30,6 +30,7 @@ npx tsx --env-file=.env scripts/charge-at-counter.ts <terminalId> <amount>
 npx tsx --env-file=.env scripts/reconcile.ts
 npx tsx --env-file=.env scripts/missed-webhooks.ts
 npx tsx --env-file=.env scripts/missed-webhooks.ts repush <hookRequestId>
+npx tsx --env-file=.env scripts/missed-webhooks.ts replay <startDate> <endDate>   # e.g. while the server was down
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.

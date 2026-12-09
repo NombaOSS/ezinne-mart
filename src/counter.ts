@@ -2,6 +2,7 @@ import { NombaError } from "@nomba/node-sdk";
 import { db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
+import { isFinalFailure } from "./transaction-status.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS counter_sales (
@@ -72,7 +73,7 @@ export async function checkCounterSale(merchantTxRef: string): Promise<CounterSa
     return "PAID";
   }
 
-  if (["PAYMENT_FAILED", "CANCELLED", "REVERSED_BY_VENDOR"].includes(transaction.status)) {
+  if (isFinalFailure(transaction.status)) {
     setStatus.run("FAILED", merchantTxRef);
     return "FAILED";
   }

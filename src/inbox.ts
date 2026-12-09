@@ -3,7 +3,7 @@ import { handleNombaEvent, type NombaEvent } from "./events.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS webhook_inbox (
-    request_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL PRIMARY KEY,
     event_type TEXT NOT NULL,
     payload TEXT NOT NULL,
     received_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -25,33 +25,54 @@ export interface WebhookInboxRow {
 
 // Saves the event. Returns false if we have already received this requestId.
 export function saveEvent(event: NombaEvent): boolean {
+  if (!event.requestId) {
+    // request_id is NOT NULL and the primary key: without it there's nothing to dedupe or
+    // retry on, so the caller should reject the delivery instead of storing it.
+    throw new RangeError("Webhook event has no requestId");
+  }
   const result = db
     .prepare(
       "INSERT INTO webhook_inbox (request_id, event_type, payload) VALUES (?, ?, ?) ON CONFLICT(request_id) DO NOTHING"
     )
-    .run(event.requestId ?? null, event.event_type ?? null, JSON.stringify(event));
+    .run(event.requestId, event.event_type ?? null, JSON.stringify(event));
   return result.changes === 1;
 }
 
-// Handles every saved event that hasn't been handled yet, oldest first.
-export async function processInbox(): Promise<void> {
-  const pending = row<WebhookInboxRow[]>(
-    db
-      .prepare("SELECT * FROM webhook_inbox WHERE processed_at IS NULL AND attempts < 10 ORDER BY received_at")
-      .all()
-  );
+const MAX_ATTEMPTS = 10;
 
-  for (const inboxRow of pending) {
-    try {
-      await handleNombaEvent(JSON.parse(inboxRow.payload) as NombaEvent);
-      db.prepare("UPDATE webhook_inbox SET processed_at = datetime('now') WHERE request_id = ?").run(inboxRow.request_id);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`Event ${inboxRow.request_id} failed: ${message}`);
-      db.prepare("UPDATE webhook_inbox SET attempts = attempts + 1, last_error = ? WHERE request_id = ?").run(
-        message,
-        inboxRow.request_id
-      );
+let processing = false;
+
+// Handles every saved event that hasn't been handled yet, oldest first. Guarded against
+// overlapping runs: from Part 6 the handlers do network I/O, so a slow run and the next
+// interval tick could otherwise process the same row at the same time.
+export async function processInbox(): Promise<void> {
+  if (processing) return;
+  processing = true;
+  try {
+    const pending = row<WebhookInboxRow[]>(
+      db
+        .prepare(`SELECT * FROM webhook_inbox WHERE processed_at IS NULL AND attempts < ${MAX_ATTEMPTS} ORDER BY received_at`)
+        .all()
+    );
+
+    for (const inboxRow of pending) {
+      try {
+        await handleNombaEvent(JSON.parse(inboxRow.payload) as NombaEvent);
+        db.prepare("UPDATE webhook_inbox SET processed_at = datetime('now') WHERE request_id = ?").run(inboxRow.request_id);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const attempts = inboxRow.attempts + 1;
+        console.error(`Event ${inboxRow.request_id} failed (attempt ${attempts}/${MAX_ATTEMPTS}): ${message}`);
+        if (attempts >= MAX_ATTEMPTS) {
+          console.error(`ALERT: event ${inboxRow.request_id} (${inboxRow.event_type}) exhausted all retries and needs manual review`);
+        }
+        db.prepare("UPDATE webhook_inbox SET attempts = attempts + 1, last_error = ? WHERE request_id = ?").run(
+          message,
+          inboxRow.request_id
+        );
+      }
     }
+  } finally {
+    processing = false;
   }
 }
