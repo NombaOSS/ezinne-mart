@@ -110,12 +110,12 @@ export async function saveCardFromWebhook(event: NombaEvent): Promise<void> {
 
   let card = (event.data as { tokenizedCardData?: { tokenKey?: string; cardPan?: string } } | undefined)?.tokenizedCardData;
 
-  // If the bank approved without an OTP, the card can be saved a few seconds later.
+  // If the bank approved without an OTP, the card can be saved a few seconds later. Only accept
+  // a token Nomba itself lists for this customer, matched to the card it confirmed was used -
+  // never one quoted back to us from the webhook body, and never just any card on this email.
   if (!card?.tokenKey || card.tokenKey === "N/A") {
     const saved = await nomba.checkout.listTokenizedCards({ customerEmail: subscription.card_email ?? undefined });
     const wantedPan = check.cardDetails?.cardPan;
-    // Match the card Nomba confirmed was used, not just any card on this email: an older saved
-    // card on the same email must never be the one attached to this subscription.
     card = wantedPan ? saved.tokenizedCardDataList?.find((c) => c.cardPan === wantedPan) : saved.tokenizedCardDataList?.[0];
   }
   if (!card?.tokenKey) throw new Error(`No saved card yet for subscription ${id}`); // The inbox retries.

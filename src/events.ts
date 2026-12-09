@@ -17,6 +17,7 @@ export interface NombaTransactionEvent {
   aliasAccountNumber?: string;
   transactionAmount: number;
   fee?: number;
+  sessionId?: string;
   [key: string]: unknown;
 }
 

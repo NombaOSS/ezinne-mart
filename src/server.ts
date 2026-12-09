@@ -1,16 +1,9 @@
 import express from "express";
-import { verifyWebhook } from "@nomba/node-sdk";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
 import type { NombaEvent } from "./events.js";
 import { resendSubscriptionOtp, submitSubscriptionOtp, type SubscriptionRow } from "./subscriptions.js";
-
-// An empty secret would make verifyWebhook accept anything signed with an empty HMAC key, so
-// anyone could forge a webhook and credit their own wallet. Refuse to start instead.
-const webhookSecret = process.env.NOMBA_WEBHOOK_SECRET;
-if (!webhookSecret) {
-  throw new Error("NOMBA_WEBHOOK_SECRET must be set");
-}
+import { checkNombaWebhook } from "./webhook-security.js";
 
 const app = express();
 
@@ -67,14 +60,16 @@ app.post("/subscriptions/:publicId/otp/resend", async (req, res) => {
 });
 
 app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb" }), async (req, res) => {
-  const genuine = verifyWebhook(
-    req.body,
-    req.header("nomba-signature"),
-    req.header("nomba-timestamp") ?? "",
-    webhookSecret
-  );
+  const check = checkNombaWebhook({
+    rawBody: req.body,
+    headers: {
+      signature: req.header("nomba-signature"),
+      timestamp: req.header("nomba-timestamp"),
+    },
+  });
 
-  if (!genuine) {
+  if (!check.ok) {
+    console.warn(`Rejected webhook: ${check.reason}`);
     return res.sendStatus(401);
   }
 
@@ -89,6 +84,15 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   res.sendStatus(200);
 
   if (isNew) setImmediate(() => processInbox().catch((error) => console.error("processInbox failed:", error)));
+});
+
+// An oversized or malformed body (express.raw's JSON.parse never runs on a signature mismatch
+// upstream, but a body over the limit throws before it reaches the route at all).
+app.use((err: Error & { type?: string; status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err.type === "entity.too.large" || err.status === 413) {
+    return res.sendStatus(413);
+  }
+  next(err);
 });
 
 // Retry anything that failed, every 30 seconds.
