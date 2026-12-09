@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 6: How To Handle Refunds and Cancellations With Nomba Checkout.** Takes card payments for grocery orders through Nomba Checkout, confirms them from the webhook (never the redirect), and handles cancelling unpaid orders and refunding paid ones, wallet or card, in full or in part, never twice.
+**Part 7: How To Build Recurring Subscriptions With Saved Cards and Direct Debits.** A weekly basket subscription: the first charge goes through Nomba Checkout with `tokenizeCard: true` to save the card, later charges use `chargeTokenizedCard` against that saved token (handling the OTP-required and declined-card cases), and `scripts/direct-debit.ts` shows the bank-mandate alternative for recurring debits straight from a customer's account.
 
 ## Running it
 
@@ -35,6 +35,12 @@ npx tsx --env-file=.env scripts/order.ts wallet <customerId> <amount>
 npx tsx --env-file=.env scripts/order.ts card <customerId> <amount>
 npx tsx --env-file=.env scripts/order.ts cancel <reference>
 npx tsx --env-file=.env scripts/order.ts refund <reference> [amount] [accountNumber] [bankCode]
+npx tsx --env-file=.env scripts/subscribe.ts <customerId> "<basket>" <amount>
+npx tsx --env-file=.env scripts/charge-subscriptions.ts   # run daily, e.g. from cron
+npx tsx --env-file=.env scripts/direct-debit.ts create <customerEmail> "<customerName>" <accountNumber> <bankCode> <amount> <merchantReference>   # merchantReference must be numeric (0-9)
+npx tsx --env-file=.env scripts/direct-debit.ts status <mandateId>
+npx tsx --env-file=.env scripts/direct-debit.ts debit <mandateId> <amount>
+npx tsx --env-file=.env scripts/direct-debit.ts
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
