@@ -1,5 +1,5 @@
 import express from "express";
-import { describeConfig } from "./config.js";
+import { config, describeConfig } from "./config.js";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
 import { log } from "./observability.js";
@@ -104,7 +104,7 @@ function logInboxFailure(error: unknown): void {
 // Retry anything that failed, every 30 seconds.
 const retries = setInterval(() => processInbox().catch(logInboxFailure), 30_000);
 
-const port = process.env.PORT ?? 3000;
+const port = config.port;
 const server = app.listen(port, () => {
   log("server_started", { port, ...describeConfig() });
   processInbox().catch(logInboxFailure); // Catch up on anything saved before a restart.

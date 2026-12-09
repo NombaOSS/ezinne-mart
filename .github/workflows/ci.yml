@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 2 * * *" # every night, 03:17 in Lagos
+  workflow_dispatch: # run it by hand from the Actions tab
 
 permissions:
   contents: read
@@ -11,6 +14,9 @@ permissions:
 jobs:
   ci:
     name: ci (${{ matrix.node-version }})
+    # Covered nightly by its own push/PR/dispatch triggers already; the schedule trigger exists
+    # only to run the contract job below, so skip this one on that trigger.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -37,3 +43,49 @@ jobs:
             (cd "$dir" && npm ci --ignore-scripts && npm run lint --if-present && npm test --if-present && npm run build --if-present)
             echo "::endgroup::"
           done
+
+  contract:
+    # Nightly, and on demand: the contract tests against Nomba's real sandbox (deep dive 8).
+    # Not on every push: it's slower, it needs secrets, and a sandbox outage shouldn't block a merge.
+    name: contract (sandbox)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Requires a "sandbox" environment (Settings > Environments) holding the NOMBA_SANDBOX_*
+    # secrets, so protection rules (required reviewers, deployment branches) apply to them.
+    environment: sandbox
+    timeout-minutes: 15
+    # One sandbox run at a time: a second dispatch overlapping the nightly run would send
+    # concurrent transfers against the same test account.
+    concurrency:
+      group: contract-sandbox
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: npm run test:contract
+        env:
+          NOMBA_SANDBOX_CLIENT_ID: ${{ secrets.NOMBA_SANDBOX_CLIENT_ID }}
+          NOMBA_SANDBOX_CLIENT_SECRET: ${{ secrets.NOMBA_SANDBOX_CLIENT_SECRET }}
+          NOMBA_SANDBOX_ACCOUNT_ID: ${{ secrets.NOMBA_SANDBOX_ACCOUNT_ID }}
+          NOMBA_SANDBOX_TEST_ACCOUNT_NUMBER: ${{ secrets.NOMBA_SANDBOX_TEST_ACCOUNT_NUMBER }}
+          NOMBA_SANDBOX_TEST_BANK_CODE: ${{ secrets.NOMBA_SANDBOX_TEST_BANK_CODE }}
+      # A failed scheduled run otherwise only notifies whoever last edited the cron schedule.
+      - name: File an issue on failure
+        if: failure()
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/issues" \
+            -d "$(jq -n \
+              --arg title "Sandbox contract tests failed ($(date -u +%F))" \
+              --arg body "${{ github.event_name }} run failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              '{title: $title, body: $body, labels: ["ci-failure"]}')"

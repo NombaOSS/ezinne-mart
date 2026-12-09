@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { NombaError } from "@nomba/node-sdk";
+import { NombaError, OutcomeUnknownError } from "@nomba/node-sdk";
 import { payoutSent } from "./accounting.js";
 import { addColumnIfMissing, atomically, db, row } from "./db.js";
 import { balanceOf } from "./ledger.js";
@@ -188,12 +188,14 @@ export async function executeRun(date: string): Promise<Record<string, { count: 
         await waitForSlot();
         account = await nomba.transfers.lookupBankAccount({ accountNumber: p.account_number, bankCode: p.bank_code });
       } catch (error) {
-        if (!(error instanceof NombaError)) throw error;
-        // Only a server-side failure (5xx) says anything about the bank itself. A 4xx (a bad
-        // account, or Nomba rate-limiting us despite the limiter) is specific to this one
-        // request and must not trip the breaker for every other rider at the same bank.
-        if (error.status >= 500) recordBank(p.bank_code, false);
-        return hold(p.merchant_tx_ref, `LOOKUP_FAILED: ${error.description ?? error.message}`);
+        // A lookup is a POST, so a 5xx or dropped connection comes back as OutcomeUnknownError
+        // (the SDK won't guess whether it landed), not a NombaError. Either way, only a
+        // server-side failure or an ambiguous one says anything about the bank itself. A 4xx
+        // NombaError (a bad account, or Nomba rate-limiting us despite the limiter) is specific
+        // to this one request and must not trip the breaker for every other rider at the same bank.
+        if (!(error instanceof NombaError) && !(error instanceof OutcomeUnknownError)) throw error;
+        if (error instanceof OutcomeUnknownError || error.status >= 500) recordBank(p.bank_code, false);
+        return hold(p.merchant_tx_ref, `LOOKUP_FAILED: ${error instanceof NombaError ? (error.description ?? error.message) : error.message}`);
       }
       if (normalizeName(account.accountName ?? "") !== normalizeName(p.account_name)) {
         return hold(p.merchant_tx_ref, `NAME_MISMATCH: bank says "${account.accountName}"`);
