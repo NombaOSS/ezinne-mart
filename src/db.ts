@@ -43,3 +43,22 @@ export interface WalletEntryRow {
 export function row<T>(value: unknown): T {
   return value as T;
 }
+
+let transactionDepth = 0;
+
+// The one way to run several statements as a unit in this codebase. Nests via SAVEPOINT, so a
+// caller that is already inside a transaction can call a function that also uses atomically().
+export function atomically<T>(fn: () => T, options: { immediate?: boolean } = {}): T {
+  const depth = transactionDepth++;
+  db.exec(depth === 0 ? (options.immediate ? "BEGIN IMMEDIATE" : "BEGIN") : `SAVEPOINT sp${depth}`);
+  try {
+    const result = fn();
+    db.exec(depth === 0 ? "COMMIT" : `RELEASE sp${depth}`);
+    return result;
+  } catch (error) {
+    db.exec(depth === 0 ? "ROLLBACK" : `ROLLBACK TO sp${depth}`);
+    throw error;
+  } finally {
+    transactionDepth = depth;
+  }
+}

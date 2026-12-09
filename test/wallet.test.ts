@@ -27,3 +27,28 @@ test("credit is idempotent on its reference, debit checks the balance", () => {
   assert.throws(() => debit(customerId, 1_000_000, "bill:airtime", "tx-3"), InsufficientFundsError);
   assert.equal(balanceOf(customerId), 400000, "a failed debit changes nothing");
 });
+
+test("a retry on an exhausted balance returns false instead of throwing", () => {
+  db.prepare("INSERT INTO customers (name, email) VALUES ('Bola Ade', 'bola@example.com')").run();
+  const customerId = 2;
+
+  assert.equal(credit(customerId, 10000, "wallet_funding", "tx-4"), true);
+  assert.equal(debit(customerId, 10000, "bill:airtime", "tx-5"), true);
+  assert.equal(balanceOf(customerId), 0);
+
+  // The same reference, retried after the balance is already spent: this must report "already
+  // done", not fail as if there were no money left.
+  assert.equal(debit(customerId, 10000, "bill:airtime", "tx-5"), false);
+});
+
+test("debit and credit reject negative, zero and non-integer amounts", () => {
+  db.prepare("INSERT INTO customers (name, email) VALUES ('Chidi Eze', 'chidi@example.com')").run();
+  const customerId = 3;
+  credit(customerId, 100000, "wallet_funding", "tx-6");
+
+  assert.throws(() => credit(customerId, -500, "wallet_funding", "tx-7"), RangeError);
+  assert.throws(() => debit(customerId, -500, "bill:airtime", "tx-8"), RangeError);
+  assert.throws(() => debit(customerId, 0, "bill:airtime", "tx-9"), RangeError);
+  assert.throws(() => debit(customerId, 10.5, "bill:airtime", "tx-10"), RangeError);
+  assert.equal(balanceOf(customerId), 100000, "no negative or fractional debit went through");
+});

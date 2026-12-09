@@ -1,6 +1,7 @@
 import { db, row } from "./db.js";
 import type { CustomerRow } from "./db.js";
 import { formatNaira, toKobo } from "./money.js";
+import { nomba } from "./nomba.js";
 import { credit } from "./wallet.js";
 
 // The shape of the fields Ezinne Mart reads off a Nomba webhook event. Only event_type,
@@ -41,7 +42,7 @@ function safeEventTypeForLog(value: unknown): string {
   }
 }
 
-export function handleNombaEvent(event: NombaEvent): void {
+export async function handleNombaEvent(event: NombaEvent): Promise<void> {
   const transaction = event.data?.transaction;
 
   if (event.event_type === "payment_success" && transaction?.aliasAccountType === "VIRTUAL") {
@@ -51,28 +52,46 @@ export function handleNombaEvent(event: NombaEvent): void {
   console.log(`Ignoring ${safeEventTypeForLog(event.event_type)} event`);
 }
 
-function fundWallet(transaction: NombaTransactionEvent): void {
-  const customer = row<Pick<CustomerRow, "id" | "name"> | undefined>(
+async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
+  const customer = row<Pick<CustomerRow, "id" | "name" | "account_number"> | undefined>(
     db
-      .prepare("SELECT id, name FROM customers WHERE account_ref = ? OR account_number = ?")
+      .prepare("SELECT id, name, account_number FROM customers WHERE account_ref = ? OR account_number = ?")
       .get(transaction.aliasAccountReference ?? null, transaction.aliasAccountNumber ?? null)
   );
 
-  if (!customer) {
-    console.warn(
-      `Payment into unknown account ${String(transaction.aliasAccountNumber ?? "")
-        .replace(/[\r\n]+/g, " ")
-        .replace(/[\x00-\x1F\x7F]+/g, "")}`
-    );
+  if (!customer || !customer.account_number) {
+    console.warn(`Payment into unknown account ${sanitizeForLog(transaction.aliasAccountNumber)}`);
     return;
   }
 
-  const amountKobo = toKobo(transaction.transactionAmount);
-  const credited = credit(customer.id, amountKobo, "wallet_funding", transaction.transactionId);
+  // The webhook's signature covers event_type, requestId and the transaction ID - not the
+  // amount or the receiving account. So before crediting anything, ask Nomba directly: did this
+  // transaction really land in this customer's account, for how much, and did it succeed?
+  const now = new Date();
+  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const page = await nomba.transactions.listVirtualAccountTransactions({
+    accountNumber: customer.account_number,
+    dateFrom: dayAgo.toISOString().slice(0, 19),
+    dateTo: now.toISOString().slice(0, 19),
+  });
+  const confirmed = page.results?.find((t) => t.id === transaction.transactionId);
+
+  if (!confirmed) {
+    console.warn(`Transaction ${sanitizeForLog(transaction.transactionId)} not yet visible on ${customer.account_number}, skipping for now`);
+    return;
+  }
+
+  if (confirmed.status !== "SUCCESS") {
+    console.log(`Ignoring ${sanitizeForLog(confirmed.id)}: status is ${sanitizeForLog(confirmed.status)}`);
+    return;
+  }
+
+  const amountKobo = toKobo(Number(confirmed.amount));
+  const credited = credit(customer.id, amountKobo, "wallet_funding", confirmed.id);
 
   console.log(
     credited
       ? `Credited ${customer.name}'s wallet with ${formatNaira(amountKobo)}`
-      : `Already credited transaction ${sanitizeForLog(transaction.transactionId)}, skipping`
+      : `Already credited transaction ${sanitizeForLog(confirmed.id)}, skipping`
   );
 }
