@@ -4,7 +4,23 @@
 // fake first, then see which of our own tests change.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Nomba, NombaError } from "@nomba/node-sdk";
+import { Nomba, NombaError, verifyWebhook } from "@nomba/node-sdk";
+import { config } from "../../src/config.js";
+import { checkNombaWebhook } from "../../src/webhook-security.js";
+import { FakeNomba } from "../fake-nomba.js";
+
+// Not a sandbox call: Nomba never delivers a live webhook to CI, so this is the closest thing
+// to a contract test for the payload and header format - it checks our verifier, and the fake's
+// hand-rolled signing, against the signing algorithm the published SDK itself ships.
+test("the webhook payload and header format match the SDK's own verifyWebhook", () => {
+  const secret = config.webhookSecrets[0]!;
+  const fake = new FakeNomba({ webhookSecret: secret });
+  const event = fake.receiveBankTransfer({ accountNumber: "0123456789", amount: 500 });
+  const { rawBody, headers } = fake.sign(event);
+
+  assert.ok(verifyWebhook(rawBody, headers.signature, headers.timestamp, secret), "the SDK's own verifyWebhook rejected the fake's signature");
+  assert.equal(checkNombaWebhook({ rawBody, headers }).ok, true);
+});
 
 type Outcome = { kind: "success" } | { kind: "pending"; status?: string } | { kind: "failed"; error: { description?: string } };
 
@@ -74,5 +90,56 @@ export function nombaContract(
     const second = (await nomba.transfers.bankTransfer<Outcome>(request, outcome)) as Outcome;
     assert.equal(second.kind, "failed");
     assert.match((second as { kind: "failed"; error: { description?: string } }).error.description ?? "", /duplicate/i);
+  });
+
+  test(`${name}: a virtual account's transactions come back as a well-shaped page`, async () => {
+    // Used by: fundWallet, which trusts this to confirm a webhook's claim before crediting.
+    // No sandbox virtual account number is configured, so this only checks the envelope Nomba
+    // replies with for an account it's never seen - a result page, or a NombaError - not real
+    // transaction data.
+    const now = new Date();
+    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    try {
+      const page = await nomba.transactions.listVirtualAccountTransactions({
+        accountNumber: account?.accountNumber ?? "0000000000",
+        dateFrom: dayAgo.toISOString().slice(0, 19),
+        dateTo: now.toISOString().slice(0, 19),
+      });
+      assert.ok(Array.isArray(page.results));
+      for (const txn of page.results) {
+        assert.equal(typeof txn.id, "string");
+        assert.equal(typeof txn.status, "string");
+        assert.equal(typeof txn.amount, "string");
+      }
+    } catch (error) {
+      assert.ok(error instanceof NombaError, `expected a NombaError, got ${error}`);
+    }
+  });
+
+  test(`${name}: a checkout order's status can be fetched back by its orderReference`, async () => {
+    // Used by: confirmCardPayment and saveCardFromWebhook, both via idType "ORDER_REFERENCE".
+    // transactionDetails.status is what callers trust, not statusCode.
+    const orderReference = `ezm-contract-${Date.now()}`;
+    const created = await nomba.checkout.createOrder({
+      order: {
+        orderReference,
+        callbackUrl: "https://example.com/callback",
+        customerEmail: "contract-test@example.com",
+        amount: 100,
+        currency: "NGN",
+      },
+    });
+    assert.equal(typeof created.checkoutLink, "string");
+
+    const found = await nomba.checkout.fetchTransaction({ idType: "ORDER_REFERENCE", id: orderReference });
+    assert.equal(typeof found.order?.orderReference, "string");
+    assert.equal(typeof found.transactionDetails?.status, "string");
+  });
+
+  test(`${name}: a customer's tokenized cards come back as a well-shaped page`, async () => {
+    // Used by: saveCardFromWebhook and chargeDueSubscriptions, which trust tokenizedCardDataList.
+    const page = await nomba.checkout.listTokenizedCards({ customerEmail: "contract-test@example.com" });
+    assert.ok(Array.isArray(page.tokenizedCardDataList ?? []));
+    assert.equal(typeof (page.nextPage ?? "0"), "string");
   });
 }
