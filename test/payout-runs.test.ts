@@ -4,13 +4,28 @@ import { NombaError } from "@nomba/node-sdk";
 
 process.env.DATABASE_PATH = ":memory:";
 const { db } = await import("../src/db.js");
-const { post } = await import("../src/ledger.js");
+const { balanceOf, post } = await import("../src/ledger.js");
 const { nomba } = await import("../src/nomba.js");
 const { recordDelivery } = await import("../src/payouts.js");
 const { approveRun, executeRun, prepareRun, releasePayout, reissuePayout, summarize } = await import("../src/payout-runs.js");
 
 // Give the Nomba account plenty of money to pay riders from.
 post({ reference: "seed", description: "test", entries: [{ account: "nomba_balance", debit: 10_000_000_00 }, { account: "sales_revenue", credit: 10_000_000_00 }] });
+
+// Every test stubs out whichever nomba.* methods it needs; restore the originals afterwards so
+// one test's stub can never leak into the next.
+const originalNomba = {
+  getParentBalance: nomba.accounts.getParentBalance,
+  lookupBankAccount: nomba.transfers.lookupBankAccount,
+  bankTransfer: nomba.transfers.bankTransfer,
+  fetchParentTransaction: nomba.requery.fetchParentTransaction,
+};
+test.afterEach(() => {
+  nomba.accounts.getParentBalance = originalNomba.getParentBalance;
+  nomba.transfers.lookupBankAccount = originalNomba.lookupBankAccount;
+  nomba.transfers.bankTransfer = originalNomba.bankTransfer;
+  nomba.requery.fetchParentTransaction = originalNomba.fetchParentTransaction;
+});
 
 function addRider(name: string, accountNumber: string, bankCode: string, accountName: string) {
   const { lastInsertRowid } = db
@@ -99,7 +114,9 @@ test("the breaker stops hammering a bank after 3 failures in a row, instead of t
   let lookups = 0;
   nomba.transfers.lookupBankAccount = (async () => {
     lookups++;
-    throw new NombaError(400, "LOOKUP_FAILED", "Bank unavailable");
+    // A 5xx, not a 4xx: this must look like the bank itself being down, not one rider's bad
+    // account data or our own request being rejected, or the breaker should not trip on it.
+    throw new NombaError(503, "LOOKUP_FAILED", "Bank unavailable");
   }) as typeof nomba.transfers.lookupBankAccount;
 
   const summary = await executeRun("2026-12-11");
@@ -118,10 +135,117 @@ test("release lets a held payout go out again; reissue is only for FAILED or REF
 
   await executeRun("2026-12-12");
   const ref = `ezm-payout-r${rider}-2026-12-12`;
-  assert.throws(() => reissuePayout(ref), /only FAILED or REFUNDED/);
+  await assert.rejects(() => reissuePayout(ref), /only FAILED or REFUNDED/);
 
   stubHappyPath();
   releasePayout(ref); // reopens the run (SENT -> APPROVED) so execute can send it again
   const summary = await executeRun("2026-12-12");
   assert.equal(summary.SUCCESS?.count, 1);
+});
+
+test("a rejected payout moves money back to rider_payable, and reissuing it books the resend", async () => {
+  // payouts_in_flight is shared across every rider and every test in this file, so it's compared
+  // by how much it moves, not by an absolute value; rider_payable:<rider> is this rider's alone.
+  const inFlight = () => balanceOf("payouts_in_flight");
+  const baseline = inFlight();
+
+  const rider = addRider("Rider E", "6666666666", "058", "Rider E");
+  recordDelivery({ riderId: rider, feeNaira: 2_700, date: "2026-12-13" });
+  prepareRun("2026-12-13", "ada");
+  const ref = `ezm-payout-r${rider}-2026-12-13`;
+
+  assert.equal(balanceOf(`rider_payable:${rider}`), 0, "owed money is 'in flight' as soon as the payout is created");
+  assert.equal(inFlight(), baseline + 270000);
+
+  nomba.accounts.getParentBalance = (async () => ({ amount: "1000000", currency: "NGN", timeCreated: "" })) as typeof nomba.accounts.getParentBalance;
+  nomba.transfers.lookupBankAccount = (async () => ({ accountNumber: "6666666666", accountName: "Rider E" })) as typeof nomba.transfers.lookupBankAccount;
+  nomba.transfers.bankTransfer = (async (_params: unknown, options: { onFailed?: (o: { error: { description?: string } }) => unknown }) =>
+    options.onFailed?.({ error: { description: "Invalid account" } })) as typeof nomba.transfers.bankTransfer;
+
+  await executeRun("2026-12-13");
+  const payout = db.prepare("SELECT status FROM payouts WHERE merchant_tx_ref = ?").get(ref) as { status: string };
+  assert.equal(payout.status, "FAILED");
+  assert.equal(balanceOf(`rider_payable:${rider}`), 270000, "payoutRejected moved it back to owed");
+  assert.equal(inFlight(), baseline, "nothing of this payout is in flight any more");
+
+  // Reissuing requeries Nomba first; a confirmed 404 means it's safe (nothing was ever sent).
+  nomba.requery.fetchParentTransaction = (async () => {
+    throw new NombaError(404, "NOT_FOUND", "no such transaction");
+  }) as typeof nomba.requery.fetchParentTransaction;
+
+  const newRef = await reissuePayout(ref);
+  assert.equal(balanceOf(`rider_payable:${rider}`), 0, "the reissue is booked as sent too, same as the original creation");
+  assert.equal(inFlight(), baseline + 270000);
+
+  const delivery = db.prepare("SELECT payout_ref FROM deliveries WHERE rider_id = ? AND delivered_on = ?").get(rider, "2026-12-13") as {
+    payout_ref: string;
+  };
+  assert.equal(delivery.payout_ref, newRef, "the delivery now points at the reissued payout, not the failed one");
+
+  stubHappyPath();
+  const summary = await executeRun("2026-12-13");
+  assert.equal(summary.SUCCESS?.count, 1);
+  assert.equal(balanceOf(`rider_payable:${rider}`), 0);
+  assert.equal(inFlight(), baseline, "fully settled: nothing left in flight");
+});
+
+test("reissuing a FAILED payout refuses when Nomba's own record says it actually succeeded", async () => {
+  const rider = addRider("Rider F", "7777777777", "058", "Rider F");
+  recordDelivery({ riderId: rider, feeNaira: 2_700, date: "2026-12-14" });
+  prepareRun("2026-12-14", "ada");
+  const ref = `ezm-payout-r${rider}-2026-12-14`;
+
+  nomba.accounts.getParentBalance = (async () => ({ amount: "1000000", currency: "NGN", timeCreated: "" })) as typeof nomba.accounts.getParentBalance;
+  nomba.transfers.lookupBankAccount = (async () => ({ accountNumber: "7777777777", accountName: "Rider F" })) as typeof nomba.transfers.lookupBankAccount;
+  nomba.transfers.bankTransfer = (async (_params: unknown, options: { onFailed?: (o: { error: { description?: string } }) => unknown }) =>
+    options.onFailed?.({ error: { description: "Rejected" } })) as typeof nomba.transfers.bankTransfer;
+  await executeRun("2026-12-14");
+
+  // A resend's rejection doesn't mean the very first attempt never landed - Nomba's own record
+  // says it did.
+  nomba.requery.fetchParentTransaction = (async () => ({ status: "SUCCESS" })) as unknown as typeof nomba.requery.fetchParentTransaction;
+  await assert.rejects(() => reissuePayout(ref), /Nomba shows SUCCESS/);
+});
+
+test("the breaker also trips on UNKNOWN transfer outcomes, not only outright rejections", async () => {
+  const riderCount = 20;
+  for (let i = 0; i < riderCount; i++) {
+    const rider = addRider(`Rider timeout-${i}`, `80000000${String(i).padStart(2, "0")}`, "999", `Rider timeout-${i}`);
+    recordDelivery({ riderId: rider, feeNaira: 2_700, date: "2026-12-15" });
+  }
+  prepareRun("2026-12-15", "ada");
+
+  nomba.accounts.getParentBalance = (async () => ({ amount: "1000000", currency: "NGN", timeCreated: "" })) as typeof nomba.accounts.getParentBalance;
+  nomba.transfers.lookupBankAccount = (async ({ accountNumber }: { accountNumber: string }) => {
+    const matching = db.prepare("SELECT account_name FROM riders WHERE account_number = ?").get(accountNumber) as
+      | { account_name: string }
+      | undefined;
+    return { accountNumber, accountName: matching?.account_name ?? "" };
+  }) as typeof nomba.transfers.lookupBankAccount;
+  let transfers = 0;
+  nomba.transfers.bankTransfer = (async (_params: unknown, options: { onPending?: (o: { cause?: unknown }) => unknown }) => {
+    transfers++;
+    // No answer at all - a timeout - comes back as UNKNOWN, the typical sign of a bank actually
+    // being down, same as an outright rejection.
+    return options.onPending?.({ cause: new Error("timeout") });
+  }) as typeof nomba.transfers.bankTransfer;
+
+  const summary = await executeRun("2026-12-15");
+  assert.ok(transfers < riderCount, `the breaker should stop well before all ${riderCount} riders, but it tried ${transfers} times`);
+  assert.ok(Object.keys(summary).some((k) => k.startsWith("HELD (BANK_PAUSED")));
+});
+
+test("executing a run that grew after approval is refused until it's re-prepared and re-approved", async () => {
+  const rider = addRider("Rider G", "9999999999", "058", "Rider G");
+  recordDelivery({ riderId: rider, feeNaira: 2_700, date: "2026-12-16" });
+  const run = prepareRun("2026-12-16", "ada");
+  assert.equal(run.status, "APPROVED", "small run, auto-approved");
+
+  // More deliveries for a new rider land on the same date before the run executes.
+  const latecomer = addRider("Rider H", "8888888888", "058", "Rider H");
+  recordDelivery({ riderId: latecomer, feeNaira: 50_000, date: "2026-12-16" });
+  prepareRun("2026-12-16", "ada"); // tags the new payout onto the same run_date; total_kobo is unchanged
+
+  stubHappyPath();
+  await assert.rejects(() => executeRun("2026-12-16"), /grew from/);
 });

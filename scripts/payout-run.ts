@@ -26,7 +26,7 @@ switch (command) {
     break;
   }
   case "reissue": {
-    console.log(`Reissued ${args[0]} as ${reissuePayout(args[0]!)}. Run "execute" again to send it.`);
+    console.log(`Reissued ${args[0]} as ${await reissuePayout(args[0]!)}. Run "execute" again to send it.`);
     break;
   }
   default: {

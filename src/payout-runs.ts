@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { NombaError } from "@nomba/node-sdk";
-import { atomically, db, row } from "./db.js";
+import { payoutSent } from "./accounting.js";
+import { addColumnIfMissing, atomically, db, row } from "./db.js";
 import { balanceOf } from "./ledger.js";
 import { formatNaira, toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -29,9 +30,8 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
-const columns = row<{ name: string }[]>(db.prepare("PRAGMA table_info(payouts)").all()).map((c) => c.name);
-if (!columns.includes("hold_reason")) db.exec("ALTER TABLE payouts ADD COLUMN hold_reason TEXT");
-if (!columns.includes("run_date")) db.exec("ALTER TABLE payouts ADD COLUMN run_date TEXT");
+addColumnIfMissing("payouts", "hold_reason", "TEXT");
+addColumnIfMissing("payouts", "run_date", "TEXT");
 
 export interface PayoutRunRow {
   run_date: string;
@@ -138,67 +138,100 @@ const normalizeName = (name: string): string =>
     .join(" ");
 
 export async function executeRun(date: string): Promise<Record<string, { count: number; total: string }>> {
-  const run = row<PayoutRunRow | undefined>(db.prepare("SELECT * FROM payout_runs WHERE run_date = ?").get(date));
-  if (run?.status !== "APPROVED") throw new Error(`Run ${date} is ${run?.status ?? "not prepared"}, not APPROVED`);
-  db.prepare("UPDATE payout_runs SET status = 'SENDING' WHERE run_date = ?").run(date);
-
-  // Pre-flight: never start a run the account can't pay for.
-  // Use the lower of what Nomba says and what the ledger says, minus a reserve.
-  const live = toKobo((await nomba.accounts.getParentBalance()).amount);
-  let available = Math.min(live, balanceOf("nomba_balance")) - RESERVE_KOBO;
-
-  const ready = runPayouts(date).filter((p) => p.status === "CREATED");
-  const toSend: RunPayoutRow[] = [];
-  for (const p of ready) {
-    // Smallest first: if money is short, the most riders still get paid.
-    if (p.amount_kobo <= available) {
-      available -= p.amount_kobo;
-      toSend.push(p);
-    } else {
-      hold(p.merchant_tx_ref, "INSUFFICIENT_FUNDS");
-    }
+  // Compare-and-set: only one caller can move an APPROVED run into SENDING.
+  const claimed = db.prepare("UPDATE payout_runs SET status = 'SENDING' WHERE run_date = ? AND status = 'APPROVED'").run(date);
+  if (claimed.changes === 0) {
+    const run = row<PayoutRunRow | undefined>(db.prepare("SELECT * FROM payout_runs WHERE run_date = ?").get(date));
+    throw new Error(`Run ${date} is ${run?.status ?? "not prepared"}, not APPROVED`);
   }
+  const run = row<PayoutRunRow>(db.prepare("SELECT * FROM payout_runs WHERE run_date = ?").get(date));
 
-  const waitForSlot = rateLimiter(POSTS_PER_SECOND);
-  const bankFailures = new Map<string, number>();
-  const bankPaused = (code: string) => (bankFailures.get(code) ?? 0) >= BANK_FAILURE_LIMIT;
-  const recordBank = (code: string, ok: boolean) => bankFailures.set(code, ok ? 0 : (bankFailures.get(code) ?? 0) + 1);
+  try {
+    const ready = runPayouts(date).filter((p) => p.status === "CREATED");
+    // The run can only send what was actually approved. Without this, tagging a late delivery's
+    // new payout onto an already-approved run_date (see prepareRun) would let it go out with no
+    // approval of its own.
+    const readyTotal = ready.reduce((sum, p) => sum + p.amount_kobo, 0);
+    if (readyTotal > run.total_kobo) {
+      throw new Error(
+        `Run ${date} grew from ${formatNaira(run.total_kobo)} (approved) to ${formatNaira(readyTotal)}; re-prepare and re-approve before executing`
+      );
+    }
 
-  await inPool(toSend, CONCURRENCY, async (p) => {
-    if (bankPaused(p.bank_code)) return hold(p.merchant_tx_ref, `BANK_PAUSED:${p.bank_code}`);
+    // Pre-flight: never start a run the account can't pay for.
+    // Use the lower of what Nomba says and what the ledger says, minus a reserve.
+    const live = toKobo((await nomba.accounts.getParentBalance()).amount);
+    let available = Math.min(live, balanceOf("nomba_balance")) - RESERVE_KOBO;
 
-    // Check the account still belongs to the rider before every payout.
-    let account;
-    try {
+    const toSend: RunPayoutRow[] = [];
+    for (const p of ready) {
+      // Smallest first: if money is short, the most riders still get paid.
+      if (p.amount_kobo <= available) {
+        available -= p.amount_kobo;
+        toSend.push(p);
+      } else {
+        hold(p.merchant_tx_ref, "INSUFFICIENT_FUNDS");
+      }
+    }
+
+    const waitForSlot = rateLimiter(POSTS_PER_SECOND);
+    const bankFailures = new Map<string, number>();
+    const bankPaused = (code: string) => (bankFailures.get(code) ?? 0) >= BANK_FAILURE_LIMIT;
+    const recordBank = (code: string, ok: boolean) => bankFailures.set(code, ok ? 0 : (bankFailures.get(code) ?? 0) + 1);
+
+    await inPool(toSend, CONCURRENCY, async (p) => {
+      if (bankPaused(p.bank_code)) return hold(p.merchant_tx_ref, `BANK_PAUSED:${p.bank_code}`);
+
+      // Check the account still belongs to the rider before every payout.
+      let account;
+      try {
+        await waitForSlot();
+        account = await nomba.transfers.lookupBankAccount({ accountNumber: p.account_number, bankCode: p.bank_code });
+      } catch (error) {
+        if (!(error instanceof NombaError)) throw error;
+        // Only a server-side failure (5xx) says anything about the bank itself. A 4xx (a bad
+        // account, or Nomba rate-limiting us despite the limiter) is specific to this one
+        // request and must not trip the breaker for every other rider at the same bank.
+        if (error.status >= 500) recordBank(p.bank_code, false);
+        return hold(p.merchant_tx_ref, `LOOKUP_FAILED: ${error.description ?? error.message}`);
+      }
+      if (normalizeName(account.accountName ?? "") !== normalizeName(p.account_name)) {
+        return hold(p.merchant_tx_ref, `NAME_MISMATCH: bank says "${account.accountName}"`);
+      }
+
       await waitForSlot();
-      account = await nomba.transfers.lookupBankAccount({ accountNumber: p.account_number, bankCode: p.bank_code });
-    } catch (error) {
-      if (!(error instanceof NombaError)) throw error;
-      recordBank(p.bank_code, false);
-      return hold(p.merchant_tx_ref, `LOOKUP_FAILED: ${error.description ?? error.message}`);
-    }
-    if (normalizeName(account.accountName ?? "") !== normalizeName(p.account_name)) {
-      return hold(p.merchant_tx_ref, `NAME_MISMATCH: bank says "${account.accountName}"`);
-    }
+      const outcome = await sendPayout(p.merchant_tx_ref);
+      // UNKNOWN (a timeout or 5xx) is the typical sign of a bank actually being down, as much as
+      // an outright FAILED. PENDING, NEEDS_REVIEW and CREATED (a TokenError retry: our own auth,
+      // not the bank) don't say anything bad about this bank.
+      recordBank(p.bank_code, outcome !== "FAILED" && outcome !== "UNKNOWN");
+    });
 
-    await waitForSlot();
-    const outcome = await sendPayout(p.merchant_tx_ref);
-    recordBank(p.bank_code, outcome !== "FAILED");
-  });
-
-  const summary = summarize(date);
-  db.prepare("UPDATE payout_runs SET status = 'SENT', summary = ? WHERE run_date = ?").run(JSON.stringify(summary), date);
-  return summary;
+    const summary = summarize(date);
+    db.prepare("UPDATE payout_runs SET status = 'SENT', summary = ? WHERE run_date = ?").run(JSON.stringify(summary), date);
+    return summary;
+  } catch (error) {
+    // Whatever went wrong, the run isn't SENT - reopen it so the remaining CREATED payouts can
+    // still go out through a retry, instead of being stuck in SENDING forever.
+    db.prepare("UPDATE payout_runs SET status = 'APPROVED' WHERE run_date = ?").run(date);
+    throw error;
+  }
 }
 
 // ---------- 4. Release what was held ----------
 
-// After a person has checked the rider's details. Nothing was ever sent for a held
-// payout, so Nomba has never seen its reference, and it's safe to reuse.
+// After a person has checked the rider's details. A HELD payout's reference was never sent to
+// Nomba (a hold always happens before sendPayout is called), so it's safe to reuse - not because
+// a HELD payout has no attempts yet; a TokenError retry or a resend after a 404 can have run up
+// attempts before this one got held. Reset them, or a payout released at attempts = MAX_ATTEMPTS
+// would go back to CREATED and then silently never be claimable again (sendPayout just returns
+// null for it, with no error).
 export function releasePayout(ref: string): void {
   atomically(() => {
     const released = db
-      .prepare("UPDATE payouts SET status = 'CREATED', hold_reason = NULL, updated_at = datetime('now') WHERE merchant_tx_ref = ? AND status = 'HELD'")
+      .prepare(
+        "UPDATE payouts SET status = 'CREATED', attempts = 0, hold_reason = NULL, updated_at = datetime('now') WHERE merchant_tx_ref = ? AND status = 'HELD'"
+      )
       .run(ref);
     if (released.changes === 0) throw new Error(`${ref} is not HELD`);
     reopenRun(ref);
@@ -207,13 +240,29 @@ export function releasePayout(ref: string): void {
 
 // A payout Nomba rejected or refunded. The rider is still owed, so pay them again:
 // a NEW payment, so a NEW reference (deep dive 1, principle 5).
-export function reissuePayout(ref: string): string {
-  return atomically(() => {
-    const old = row<RunPayoutRow | undefined>(db.prepare("SELECT * FROM payouts WHERE merchant_tx_ref = ?").get(ref));
-    if (!old || !["FAILED", "REFUNDED"].includes(old.status)) {
-      throw new Error(`${ref} is ${old?.status}, only FAILED or REFUNDED payouts can be reissued`);
-    }
+export async function reissuePayout(ref: string): Promise<string> {
+  const old = row<RunPayoutRow | undefined>(db.prepare("SELECT * FROM payouts WHERE merchant_tx_ref = ?").get(ref));
+  if (!old || !["FAILED", "REFUNDED"].includes(old.status)) {
+    throw new Error(`${ref} is ${old?.status}, only FAILED or REFUNDED payouts can be reissued`);
+  }
 
+  // FAILED can be reached on a rejected *resend* of this same reference, which says nothing
+  // about whether the very first attempt actually landed (see sendPayout). Ask Nomba directly
+  // before paying again: only a confirmed REFUND, or Nomba genuinely never having seen it, means
+  // the money never actually left.
+  if (old.status === "FAILED") {
+    try {
+      const transaction = await nomba.requery.fetchParentTransaction({ merchantTxRef: ref });
+      if (transaction.status?.toUpperCase() !== "REFUND") {
+        throw new Error(`${ref} is FAILED locally but Nomba shows ${transaction.status}; resolve this manually before reissuing`);
+      }
+    } catch (error) {
+      if (!(error instanceof NombaError) || error.status !== 404) throw error;
+      // Genuinely never seen by Nomba: safe to reissue.
+    }
+  }
+
+  return atomically(() => {
     const reissues = row<{ n: number }>(db.prepare("SELECT COUNT(*) AS n FROM payouts WHERE merchant_tx_ref LIKE ?").get(`${ref}-reissue-%`)).n;
     const newRef = `${ref}-reissue-${reissues + 1}`;
     db.prepare("INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status, run_date) VALUES (?, ?, ?, 'CREATED', ?)").run(
@@ -222,6 +271,10 @@ export function reissuePayout(ref: string): string {
       old.amount_kobo,
       old.run_date
     );
+    // Mirrors createDailyPayouts: a CREATED payout is already "committed to", so it's booked as
+    // sent (rider_payable -> payouts_in_flight) right away, not when sendPayout actually fires.
+    payoutSent({ ref: newRef, riderId: old.rider_id, amountKobo: old.amount_kobo });
+    db.prepare("UPDATE deliveries SET payout_ref = ? WHERE payout_ref = ?").run(newRef, ref);
     db.prepare("UPDATE payouts SET status = 'REISSUED', hold_reason = ? WHERE merchant_tx_ref = ?").run(`Replaced by ${newRef}`, ref);
     reopenRun(ref);
     return newRef;
