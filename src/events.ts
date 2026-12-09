@@ -29,6 +29,18 @@ function sanitizeForLog(value: unknown): string {
   return String(value ?? "").replace(/[\r\n]+/g, " ").replace(/[\x00-\x1F\x7F]+/g, "");
 }
 
+function safeEventTypeForLog(value: unknown): string {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  switch (normalized) {
+    case "payment_success":
+    case "payment_failed":
+    case "payment_pending":
+      return normalized;
+    default:
+      return "unknown";
+  }
+}
+
 export function handleNombaEvent(event: NombaEvent): void {
   const transaction = event.data?.transaction;
 
@@ -36,7 +48,7 @@ export function handleNombaEvent(event: NombaEvent): void {
     return fundWallet(transaction);
   }
 
-  console.log(`Ignoring ${sanitizeForLog(event.event_type)} event`);
+  console.log(`Ignoring ${safeEventTypeForLog(event.event_type)} event`);
 }
 
 function fundWallet(transaction: NombaTransactionEvent): void {
