@@ -12,11 +12,12 @@ if (!amount) {
   process.exit(1);
 }
 
-// 1. Confirm the meter belongs to who the customer thinks it does, before taking any money.
+// Show who the meter belongs to before paying. payElectricity() re-checks this itself, so the
+// payment is still safe even if this script is skipped.
 const meter = await nomba.electricity.lookupMeter({ disco: disco!, customerId: meterNumber! });
 console.log(`Meter ${meterNumber}: ${meter.name}, ${meter.address}`);
 
-// 2. Pay from the wallet.
+// Pay from the wallet.
 const customer = row<Pick<CustomerRow, "name">>(
   db.prepare("SELECT name FROM customers WHERE id = ?").get(Number(customerId))
 );

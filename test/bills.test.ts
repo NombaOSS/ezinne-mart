@@ -39,3 +39,22 @@ test("a succeeded purchase keeps the money and records the result", () => {
   assert.equal(purchase.status, "SUCCESS");
   assert.deepEqual(JSON.parse(purchase.details), { productId: "mtn1" });
 });
+
+test("a late failure for a purchase already marked succeeded does not refund", () => {
+  debit(1, 20000, "bill:airtime", "ezm-airtime-2");
+  db.prepare(
+    "INSERT INTO bill_purchases (merchant_tx_ref, customer_id, product, amount_kobo, status) VALUES ('ezm-airtime-2', 1, 'airtime', 20000, 'PROCESSING')"
+  ).run();
+  markBillSucceeded("ezm-airtime-2", {});
+  const balanceAfterSuccess = balanceOf(1);
+
+  // A late requery/webhook disagreeing with a result we already settled: the customer keeps
+  // what they were sold and must not also be refunded.
+  markBillFailed("ezm-airtime-2", "late disagreement");
+  assert.equal(balanceOf(1), balanceAfterSuccess, "a SUCCESS purchase is never refunded afterwards");
+
+  const purchase = db.prepare("SELECT status FROM bill_purchases WHERE merchant_tx_ref = ?").get("ezm-airtime-2") as {
+    status: string;
+  };
+  assert.equal(purchase.status, "SUCCESS", "the terminal status is not overwritten");
+});

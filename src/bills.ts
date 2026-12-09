@@ -6,7 +6,7 @@ import type {
   Network,
   OutcomeHandlers,
 } from "@nomba/node-sdk";
-import { db, row } from "./db.js";
+import { atomically, db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
 import { credit, debit } from "./wallet.js";
@@ -35,15 +35,23 @@ export interface BillPurchaseRow {
 
 const setStatus = db.prepare("UPDATE bill_purchases SET status = ?, details = ? WHERE merchant_tx_ref = ?");
 
+// Only a purchase still in flight can be marked done. Without this, a late failure (or a
+// duplicate webhook/requery) for a purchase already SUCCESS would refund a customer who also
+// kept the airtime, or re-run a terminal transition a second time.
+const setStatusIfInFlight = db.prepare(
+  "UPDATE bill_purchases SET status = ?, details = ? WHERE merchant_tx_ref = ? AND status IN ('PROCESSING', 'PENDING')"
+);
+
 export function markBillSucceeded(merchantTxRef: string, details?: unknown): void {
-  setStatus.run("SUCCESS", JSON.stringify(details ?? null), merchantTxRef);
+  setStatusIfInFlight.run("SUCCESS", JSON.stringify(details ?? null), merchantTxRef);
 }
 
 export function markBillFailed(merchantTxRef: string, reason: string): void {
   const purchase = row<BillPurchaseRow>(
     db.prepare("SELECT * FROM bill_purchases WHERE merchant_tx_ref = ?").get(merchantTxRef)
   );
-  setStatus.run("FAILED", JSON.stringify({ reason }), merchantTxRef);
+  const result = setStatusIfInFlight.run("FAILED", JSON.stringify({ reason }), merchantTxRef);
+  if (result.changes !== 1) return; // Already resolved; don't refund a purchase that's settled.
   // Give the customer their money back. The reference makes this safe to run twice.
   credit(purchase.customer_id, purchase.amount_kobo, `refund:${purchase.product}`, `${merchantTxRef}:refund`);
 }
@@ -67,10 +75,14 @@ async function payFromWallet<T>({ customerId, product, amountNaira, purchase }: 
   const amountKobo = toKobo(amountNaira);
 
   // 1. Debit first. If the customer can't afford it, this throws and nothing else happens.
-  debit(customerId, amountKobo, `bill:${product}`, merchantTxRef);
-  db.prepare(
-    "INSERT INTO bill_purchases (merchant_tx_ref, customer_id, product, amount_kobo, status) VALUES (?, ?, ?, ?, 'PROCESSING')"
-  ).run(merchantTxRef, customerId, product, amountKobo);
+  // Both writes are one transaction, so a crash in between can never leave a debit with no
+  // purchase row for reconciliation to find.
+  atomically(() => {
+    debit(customerId, amountKobo, `bill:${product}`, merchantTxRef);
+    db.prepare(
+      "INSERT INTO bill_purchases (merchant_tx_ref, customer_id, product, amount_kobo, status) VALUES (?, ?, ?, ?, 'PROCESSING')"
+    ).run(merchantTxRef, customerId, product, amountKobo);
+  });
 
   // 2. Ask Nomba. Every possible outcome is handled explicitly.
   try {
@@ -146,7 +158,7 @@ export async function buyData({
   });
 }
 
-export function payElectricity({
+export async function payElectricity({
   customerId,
   disco,
   meterNumber,
@@ -161,6 +173,10 @@ export function payElectricity({
   amount: number;
   payerName: string;
 }) {
+  // Confirm the meter belongs to who the customer thinks it does, before taking any money. Live
+  // here, not in a script, so anyone calling payElectricity() gets the same check.
+  await nomba.electricity.lookupMeter({ disco, customerId: meterNumber });
+
   return payFromWallet<ElectricityPaymentV2Result>({
     customerId,
     product: "electricity",
