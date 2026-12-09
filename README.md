@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 4: How To Take In-Store Payments With Nomba Terminals.** Pushes the exact sale amount to a card terminal so the cashier never types it, then confirms the payment by requerying Ezinne Mart's own reference instead of guessing.
+**Part 5: How To Handle Nomba Webhooks Reliably.** A webhook inbox saves every event and replies `200` before doing any work, so a slow handler or a bug can't lose an event or double-process it. A reconciliation job settles pending bill purchases and counter sales, and a script finds and replays missed webhooks.
 
 ## Running it
 
@@ -27,6 +27,9 @@ npx tsx --env-file=.env scripts/buy-data.ts <customerId> <phone> <network> <prod
 npx tsx --env-file=.env scripts/pay-electricity.ts <customerId> <disco> <meterNumber> <PREPAID|POSTPAID> <amount>
 npx tsx --env-file=.env scripts/terminals.ts assign <serialNumber> "<label>"
 npx tsx --env-file=.env scripts/charge-at-counter.ts <terminalId> <amount>
+npx tsx --env-file=.env scripts/reconcile.ts
+npx tsx --env-file=.env scripts/missed-webhooks.ts
+npx tsx --env-file=.env scripts/missed-webhooks.ts repush <hookRequestId>
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
