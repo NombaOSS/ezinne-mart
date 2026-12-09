@@ -53,7 +53,7 @@ export async function handleNombaEvent(event: NombaEvent): Promise<void> {
   }
 
   if (event.event_type === "payment_success" && orderReference?.startsWith("ezm-order-")) {
-    return confirmCardPayment(orderReference, transaction?.transactionId);
+    return confirmCardPayment(orderReference);
   }
 
   console.log(`Ignoring ${safeEventTypeForLog(event.event_type)} event`);

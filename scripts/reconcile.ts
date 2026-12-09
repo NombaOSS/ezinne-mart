@@ -1,9 +1,15 @@
 import { resolveBills } from "../src/bills.js";
 import { checkCounterSale } from "../src/counter.js";
 import { db, row } from "../src/db.js";
+import { stuckRefunds } from "../src/orders.js";
 
 // 1. Bill purchases we never got a final answer for.
 const billsChecked = await resolveBills();
+
+// Card refunds a transport failure left locked, with no way to tell if Nomba received them.
+for (const order of stuckRefunds()) {
+  console.log(`! ${order.reference} is REFUND_PENDING with no confirmed outcome, needs a human`);
+}
 
 // 2. Counter sales still waiting for a card. One bad row (a network error, an amount mismatch)
 // is logged and skipped, not left to abort every sale after it.
