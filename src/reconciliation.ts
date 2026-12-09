@@ -1,7 +1,10 @@
+import { isBillInFlight } from "./bills.js";
+import { isCounterSaleInFlight } from "./counter.js";
 import { atomically, db, row } from "./db.js";
 import { balanceOf, ensureAccount, post } from "./ledger.js";
 import { formatNaira, toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
+import { isPayoutInFlight } from "./payouts.js";
 
 db.exec(`
   -- Nomba's side: every line of the bank statement, imported as-is.
@@ -83,13 +86,20 @@ function lagosDay(date: string): { start: Date; end: Date } {
 
 // ---------- 1. Import Nomba's statement ----------
 
+// Only these statuses mean cash actually moved. PENDING_BILLING hasn't settled yet; CANCELLED,
+// PAYMENT_FAILED and REVERSED_BY_VENDOR mean it was reversed or never went through - either way,
+// no net effect on the Nomba balance.
+const SETTLED_STATUSES = new Set(["SUCCESS", "REFUND"]);
+
 // Money in is net of Nomba's fee, money out costs the amount plus the fee.
 // (See the review notes: this is the one assumption about Nomba's format.)
 export function cashEffect({
   transaction_type,
+  status,
   amount_kobo,
   fee_kobo,
-}: Pick<NombaStatementRow, "transaction_type" | "amount_kobo" | "fee_kobo">): number {
+}: Pick<NombaStatementRow, "transaction_type" | "status" | "amount_kobo" | "fee_kobo">): number {
+  if (!SETTLED_STATUSES.has(status)) return 0;
   return transaction_type === "CREDIT" ? amount_kobo - fee_kobo : -(amount_kobo + fee_kobo);
 }
 
@@ -148,14 +158,21 @@ interface StatementKeyEntry {
   firstAt: string;
 }
 
-// The key a ledger transaction is known by at Nomba.
-function keyForLedgerReference(reference: string): string {
-  const base = reference.replace(/:(settled|paid)$/, "");
-  // Card orders: Nomba knows the payment by its transaction ID, which the webhook gave us.
-  const order = row<{ nomba_transaction_id: string | null } | undefined>(
-    db.prepare("SELECT nomba_transaction_id FROM orders WHERE reference = ?").get(base)
+// Card orders: Nomba knows the payment by its transaction ID, which the webhook gave us. Fetched
+// once per run, not once per ledger row - there can be thousands of those.
+function orderTransactionIds(): Map<string, string> {
+  return new Map(
+    row<{ reference: string; nomba_transaction_id: string }[]>(
+      db.prepare("SELECT reference, nomba_transaction_id FROM orders WHERE nomba_transaction_id IS NOT NULL").all()
+    ).map((o) => [o.reference, o.nomba_transaction_id])
   );
-  if (order?.nomba_transaction_id) return order.nomba_transaction_id;
+}
+
+// The key a ledger transaction is known by at Nomba.
+function keyForLedgerReference(reference: string, orderTxIds: Map<string, string>): string {
+  const base = reference.replace(/:(settled|paid)$/, "");
+  const transactionId = orderTxIds.get(base);
+  if (transactionId) return transactionId;
   return base.replace(/^recon-(fee|correction):/, "");
 }
 
@@ -180,8 +197,9 @@ function ledgerByKey(): Map<string, LedgerKeyEntry> {
     ).map((l) => [l.ledger_key, l.statement_key])
   );
   const byKey = new Map<string, LedgerKeyEntry>();
+  const orderTxIds = orderTransactionIds();
   for (const line of ledgerCash()) {
-    const ownKey = keyForLedgerReference(line.reference);
+    const ownKey = keyForLedgerReference(line.reference, orderTxIds);
     const key = manual.get(ownKey) ?? ownKey;
     const entry = byKey.get(key) ?? { cash: 0, references: [], firstAt: line.created_at };
     entry.cash += line.cash_kobo;
@@ -197,7 +215,7 @@ function statementByKey(): Map<string, StatementKeyEntry> {
   for (const line of row<NombaStatementRow[]>(db.prepare("SELECT * FROM nomba_statement").all())) {
     const entry = byKey.get(line.match_key) ?? { cash: 0, fees: 0, lines: [], firstAt: line.time_updated };
     entry.cash += cashEffect(line);
-    entry.fees += line.fee_kobo;
+    if (SETTLED_STATUSES.has(line.status)) entry.fees += line.fee_kobo;
     entry.lines.push(line);
     if (line.time_updated < entry.firstAt) entry.firstAt = line.time_updated;
     byKey.set(line.match_key, entry);
@@ -207,15 +225,15 @@ function statementByKey(): Map<string, StatementKeyEntry> {
 
 // Is this something Ezinne Mart knows it sent, and is still waiting to hear about?
 function inFlight(key: string): boolean {
-  return Boolean(
-    db.prepare("SELECT 1 FROM payouts WHERE merchant_tx_ref = ? AND status IN ('SENDING','PENDING','UNKNOWN')").get(key) ??
-      db.prepare("SELECT 1 FROM bill_purchases WHERE merchant_tx_ref = ? AND status IN ('PROCESSING','PENDING')").get(key) ??
-      db.prepare("SELECT 1 FROM counter_sales WHERE merchant_tx_ref = ? AND status = 'WAITING_FOR_CARD'").get(key)
-  );
+  return isPayoutInFlight(key) || isBillInFlight(key) || isCounterSaleInFlight(key);
 }
 
 // ---------- 3. Compare and classify ----------
 
+// statementByKey() and ledgerByKey() each load their whole table before filtering by date; fine
+// for the statement (one business's lifetime of lines), but it does mean every run re-scans the
+// entire ledger. A real "at scale" version would push the date filter into the SQL for both
+// sides; this one hasn't needed to yet.
 export function reconcile(date: string): ReconItem[] {
   const { start, end } = lagosDay(date);
   const inWindow = (iso: string) => iso >= start.toISOString() && iso <= end.toISOString();
@@ -293,7 +311,9 @@ function suggestPairs(items: ReconItem[], statement: Map<string, StatementKeyEnt
   const used = new Set<string>();
 
   for (const s of statementOnly) {
-    const sTime = new Date(statement.get(s.key)!.firstAt).getTime();
+    // Nomba's timestamp has no zone suffix and is UTC, like the ledger's; without "Z", a local
+    // machine not already on UTC parses it as local time and the window drifts by the offset.
+    const sTime = new Date(`${statement.get(s.key)!.firstAt}Z`).getTime();
     const candidate = ledgerOnly.find((l) => {
       if (used.has(l.key) || l.ledger_kobo !== s.statement_kobo) return false;
       const lTime = new Date(`${ledger.get(l.key)!.firstAt.replace(" ", "T")}Z`).getTime();
@@ -327,6 +347,13 @@ export function confirmLink(statementKey: string, ledgerKey: string): void {
 // A person has found out what really happened, e.g. "that ₦3,000 was the generator repair".
 // Book the difference against the right account, so the ledger matches Nomba from now on.
 export function postCorrection(key: string, account: string, reason: string): boolean {
+  // A key still in flight isn't actually wrong yet - it's just not settled. Correcting it now
+  // books an expense that the eventual settlement (payoutSettled, etc.) will book again when it
+  // lands, double-counting it. Wait for the item to actually become an open AMOUNT_MISMATCH.
+  if (inFlight(key)) {
+    throw new Error(`${key} is still in flight at Nomba; wait for it to settle before correcting it`);
+  }
+
   const s = statementByKey().get(key);
   const l = ledgerByKey().get(key);
   const diff = (s?.cash ?? 0) - (l?.cash ?? 0);
@@ -361,7 +388,11 @@ export interface ReconProof {
   openItems: ReconItemRow[];
 }
 
-// Every naira of difference between Nomba and the ledger must be explained by an open item.
+// Every naira of difference between Nomba and the ledger must be explained by an open item from
+// a run that has already happened. This compares a live balance (now) against the last run's open
+// items, so anything that moved after that run - a sale five minutes ago, say - shows up as
+// unexplained until the next `run` catches it. That's deliberately conservative: it only ever
+// under-reports what's explained, never claims something is fine when it might not be.
 export async function proveBalance(): Promise<ReconProof> {
   const nombaKobo = toKobo((await nomba.accounts.getParentBalance()).amount);
   const ledgerKobo = balanceOf("nomba_balance");

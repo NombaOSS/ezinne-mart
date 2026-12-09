@@ -42,8 +42,15 @@ function insertStatementLine(overrides: Partial<Record<string, unknown>>) {
 }
 
 test("cashEffect nets a fee off credits and adds it to debits", () => {
-  assert.equal(cashEffect({ transaction_type: "CREDIT", amount_kobo: 10000, fee_kobo: 50 }), 9950);
-  assert.equal(cashEffect({ transaction_type: "DEBIT", amount_kobo: 10000, fee_kobo: 50 }), -10050);
+  assert.equal(cashEffect({ transaction_type: "CREDIT", status: "SUCCESS", amount_kobo: 10000, fee_kobo: 50 }), 9950);
+  assert.equal(cashEffect({ transaction_type: "DEBIT", status: "SUCCESS", amount_kobo: 10000, fee_kobo: 50 }), -10050);
+});
+
+test("cashEffect is zero for a line that was never actually settled", () => {
+  for (const status of ["PENDING_BILLING", "CANCELLED", "PAYMENT_FAILED", "REVERSED_BY_VENDOR"]) {
+    assert.equal(cashEffect({ transaction_type: "CREDIT", status, amount_kobo: 10000, fee_kobo: 50 }), 0, status);
+  }
+  assert.equal(cashEffect({ transaction_type: "CREDIT", status: "REFUND", amount_kobo: 10000, fee_kobo: 0 }), 10000);
 });
 
 test("a key on both sides for the same amount is MATCHED", () => {
@@ -102,6 +109,15 @@ test("money Nomba moved that the ledger never heard of is STATEMENT_ONLY", () =>
   assert.equal(after.find((i) => i.key === "API-P2P-DASH-1")?.category, "MATCHED");
 });
 
+test("postCorrection refuses a key that's still in flight, so it can't be booked twice", () => {
+  db.prepare("INSERT INTO riders (name, account_number, bank_code, account_name) VALUES ('Tunde', '001', '058', 'Tunde Bello')").run();
+  db.prepare(
+    "INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES ('ezm-payout-r1-2026-12-08', 1, 50000, 'SENDING')"
+  ).run();
+
+  assert.throws(() => postCorrection("ezm-payout-r1-2026-12-08", "operating_expenses", "Looked fine at a glance"), /in flight/);
+});
+
 test("money the ledger moved that Nomba's statement never shows is LEDGER_ONLY", () => {
   // Insert directly, back-dated into the day under test (ledger_transactions is immutable,
   // and post() always stamps "now", which may not be the fixed date these tests use).
@@ -120,14 +136,45 @@ test("money the ledger moved that Nomba's statement never shows is LEDGER_ONLY",
 });
 
 test("the proof holds: Nomba minus the ledger equals every open item's difference", async () => {
+  // Compute the two sides independently of proveBalance(), straight from the tables it reads, so
+  // this isn't just proveBalance's own formula checked against itself.
+  const ledgerKobo = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE e.direction WHEN 'debit' THEN e.amount_kobo ELSE -e.amount_kobo END), 0) AS kobo
+       FROM ledger_entries e WHERE e.account_code = 'nomba_balance'`
+    )
+    .get() as { kobo: number };
+  const openDiff = db
+    .prepare(
+      `SELECT COALESCE(SUM(COALESCE(statement_kobo, 0) - COALESCE(ledger_kobo, 0)), 0) AS diff
+       FROM recon_items r WHERE category NOT IN ('MATCHED', 'ADJUSTED')
+       AND run_date = (SELECT MAX(run_date) FROM recon_items r2 WHERE r2.match_key = r.match_key)`
+    )
+    .get() as { diff: number };
+
+  // Pick a Nomba balance that is exactly the ledger's balance plus every open item's diff - the
+  // only value for which the proof should actually hold.
+  const nombaKobo = ledgerKobo.kobo + openDiff.diff;
   nomba.accounts.getParentBalance = (async () => ({
-    amount: "0",
+    amount: (nombaKobo / 100).toFixed(2),
     currency: "NGN",
     timeCreated: "2026-12-08",
   })) as typeof nomba.accounts.getParentBalance;
 
   const proof = await proveBalance();
-  const expectedDiff = proof.openItems.reduce((sum, i) => sum + (i.statement_kobo ?? 0) - (i.ledger_kobo ?? 0), 0);
-  assert.equal(proof.explainedKobo, expectedDiff);
+  assert.equal(proof.nombaKobo, nombaKobo);
+  assert.equal(proof.differenceKobo, openDiff.diff, "the difference from Nomba must equal the open items' total diff");
+  assert.equal(proof.differenceKobo, proof.explainedKobo, "every naira of difference must be explained by an open item");
   assert.ok(proof.openItems.every((i) => i.category !== "MATCHED" && i.category !== "ADJUSTED"), "only open items count as explained");
+});
+
+test("the proof fails loudly when Nomba's balance doesn't match what the open items explain", async () => {
+  nomba.accounts.getParentBalance = (async () => ({
+    amount: "999999.99",
+    currency: "NGN",
+    timeCreated: "2026-12-08",
+  })) as typeof nomba.accounts.getParentBalance;
+
+  const proof = await proveBalance();
+  assert.notEqual(proof.differenceKobo, proof.explainedKobo, "an arbitrary real balance should not coincidentally match");
 });

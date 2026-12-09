@@ -19,8 +19,12 @@ async function printProof() {
 
 if (command === "run") {
   const [date] = args;
-  const imported = await importStatement(date!);
-  const items = reconcile(date!);
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    console.error("Usage: reconcile-books.ts run <YYYY-MM-DD>");
+    process.exit(1);
+  }
+  const imported = await importStatement(date);
+  const items = reconcile(date);
 
   console.log(`Imported ${imported} statement line(s) for ${date}\n`);
   const order: ReconCategory[] = ["AMOUNT_MISMATCH", "STATEMENT_ONLY", "LEDGER_ONLY", "SUGGESTED", "TIMING", "ADJUSTED", "MATCHED"];
@@ -41,8 +45,12 @@ if (command === "run") {
 } else if (command === "correct") {
   const [key, account, ...reason] = args;
   if (!reason.length) throw new Error('Usage: correct <key> <account> "what happened"');
-  postCorrection(key!, account!, reason.join(" "));
-  console.log(`Posted a correction for ${key} against ${account}. Re-run the day to update the results.`);
+  const posted = postCorrection(key!, account!, reason.join(" "));
+  console.log(
+    posted
+      ? `Posted a correction for ${key} against ${account}. Re-run the day to update the results.`
+      : `${key} was already corrected; nothing new was posted.`
+  );
 } else if (command === "prove") {
   await printProof();
 } else {
