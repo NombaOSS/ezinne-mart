@@ -64,21 +64,25 @@ export async function startCounterSale({
     "INSERT INTO counter_sales (merchant_tx_ref, terminal_id, amount_kobo, status, branch_code) VALUES (?, ?, ?, 'WAITING_FOR_CARD', ?)"
   ).run(merchantTxRef, terminalId, toKobo(amount), branch ?? null);
 
+  let completed = false;
   await nomba.terminals.pushPaymentRequest(
     terminalId,
     { merchantTxRef, amount, currency: "NGN" },
     {
       // "completed" straight away is rare: usually the customer still has to tap or insert a card.
+      // Don't mark it PAID here: go through checkCounterSale, which also checks the amount, so
+      // there's only one way a sale can become PAID.
       onSuccess: () => {
-        markPaid(merchantTxRef);
+        completed = true;
       },
-      onPending: () => {}, // Still waiting for the card. We confirm below.
+      onPending: () => {}, // Still waiting for the card. checkCounterSale confirms it later.
       onFailed: () => {
         setStatus.run("FAILED", merchantTxRef);
       },
     }
   );
 
+  if (completed) await checkCounterSale(merchantTxRef);
   return merchantTxRef;
 }
 
@@ -86,7 +90,8 @@ export type CounterSaleStatus = "PAID" | "FAILED" | "WAITING_FOR_CARD";
 
 // Asks Nomba what happened to the sale. Returns PAID, FAILED or WAITING_FOR_CARD.
 export async function checkCounterSale(merchantTxRef: string): Promise<CounterSaleStatus> {
-  const sale = row<CounterSaleRow>(db.prepare("SELECT * FROM counter_sales WHERE merchant_tx_ref = ?").get(merchantTxRef));
+  const sale = row<CounterSaleRow | undefined>(db.prepare("SELECT * FROM counter_sales WHERE merchant_tx_ref = ?").get(merchantTxRef));
+  if (!sale) throw new Error(`No counter sale with reference ${merchantTxRef}`);
   if (sale.status !== "WAITING_FOR_CARD") return sale.status as CounterSaleStatus;
 
   let transaction;

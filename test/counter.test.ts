@@ -45,3 +45,7 @@ test("a branch sale posts fee-aware to the branch's own accounts, not the main o
   assert.equal(balanceOf("sales_revenue:ogui"), 150000, "the full sale still counts as branch revenue");
   assert.equal(balanceOf("nomba_balance"), 0, "nothing posted to the main account for a branch sale");
 });
+
+test("checking an unknown reference fails with a clear error, not a crash", async () => {
+  await assert.rejects(() => checkCounterSale("ezm-counter-does-not-exist"), /No counter sale with reference/);
+});
