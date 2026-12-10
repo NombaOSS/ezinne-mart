@@ -1,4 +1,4 @@
-import { TokenError } from "@nomba/node-sdk";
+import { NombaError, TokenError } from "@nomba/node-sdk";
 import type {
   AirtimePurchaseV2Result,
   DataPurchaseV2Result,
@@ -9,6 +9,7 @@ import type {
 import { atomically, db, row } from "./db.js";
 import { toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
+import { isFinalFailure } from "./transaction-status.js";
 import { credit, debit } from "./wallet.js";
 
 db.exec(`
@@ -187,4 +188,54 @@ export async function payElectricity({
         outcomes
       ),
   });
+}
+
+// Requeries every bill purchase we never got a final answer for (no webhook, and Nomba's own
+// outcome handlers never ran), and settles whatever Nomba can now confirm. One bad row (a
+// network error, an unexpected status) is logged and skipped, not left to abort every row after
+// it - reconciliation runs periodically, so there's always another chance.
+export async function resolveBills(): Promise<number> {
+  const unsettled = row<BillPurchaseRow[]>(
+    db
+      .prepare(
+        `SELECT * FROM bill_purchases
+         WHERE status IN ('PROCESSING', 'PENDING')
+           AND created_at < datetime('now', '-2 minutes')`
+      )
+      .all()
+  );
+
+  for (const bill of unsettled) {
+    try {
+      const transaction = await nomba.requery.fetchParentTransaction({ merchantTxRef: bill.merchant_tx_ref });
+
+      if (transaction.status === "SUCCESS") {
+        markBillSucceeded(bill.merchant_tx_ref, transaction);
+        console.log(`✔ ${bill.merchant_tx_ref} succeeded`);
+      } else if (isFinalFailure(transaction.status)) {
+        markBillFailed(bill.merchant_tx_ref, transaction.status);
+        console.log(`✘ ${bill.merchant_tx_ref} failed (${transaction.status}), wallet refunded`);
+      } else {
+        console.log(`… ${bill.merchant_tx_ref} still ${transaction.status}`);
+      }
+    } catch (error) {
+      if (!(error instanceof NombaError) || error.status !== 404) {
+        console.error(`Reconciling ${bill.merchant_tx_ref} failed: ${error instanceof Error ? error.message : error}`);
+        continue;
+      }
+
+      // Nomba has no record of it. Give it 30 minutes before asking a human to look.
+      const isOld = row<{ old: number }>(
+        db
+          .prepare("SELECT created_at < datetime('now', '-30 minutes') AS old FROM bill_purchases WHERE merchant_tx_ref = ?")
+          .get(bill.merchant_tx_ref)
+      ).old;
+      if (isOld) {
+        db.prepare("UPDATE bill_purchases SET status = 'NEEDS_REVIEW' WHERE merchant_tx_ref = ?").run(bill.merchant_tx_ref);
+        console.log(`? ${bill.merchant_tx_ref} not found at Nomba after 30 minutes, flagged for review`);
+      }
+    }
+  }
+
+  return unsettled.length;
 }
