@@ -2,6 +2,7 @@ import { db, row } from "./db.js";
 import type { CustomerRow } from "./db.js";
 import { formatNaira, toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
+import { confirmCardPayment } from "./orders.js";
 import { credit } from "./wallet.js";
 
 // The shape of the fields Ezinne Mart reads off a Nomba webhook event. Only event_type,
@@ -22,6 +23,7 @@ export interface NombaEvent {
   requestId?: string;
   data?: {
     transaction?: NombaTransactionEvent;
+    order?: { orderReference?: string };
     [key: string]: unknown;
   };
 }
@@ -44,6 +46,13 @@ function safeEventTypeForLog(value: unknown): string {
 
 export async function handleNombaEvent(event: NombaEvent): Promise<void> {
   const transaction = event.data?.transaction;
+  const orderReference = event.data?.order?.orderReference;
+
+  // Orders first: a Checkout order paid by bank transfer can also arrive with a VIRTUAL alias
+  // account, and it must be marked paid, not credited to a wallet.
+  if (event.event_type === "payment_success" && orderReference?.startsWith("ezm-order-")) {
+    return confirmCardPayment(orderReference);
+  }
 
   if (event.event_type === "payment_success" && transaction?.aliasAccountType === "VIRTUAL") {
     return fundWallet(transaction);
