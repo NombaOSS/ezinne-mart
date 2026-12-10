@@ -220,7 +220,7 @@ export class FakeNomba {
     if (method === "POST" && path === "/v2/transfers/bank") {
       const merchantTxRef = body.merchantTxRef as string;
       const amount = body.amount as number;
-      if (this.transfers.has(merchantTxRef)) return fail(400, "400", "Suspected duplicate transaction");
+      if (this.transfers.has(merchantTxRef)) return fail(400, "400", "Unable to create a suspected duplicate transaction");
       if (amount > this.balanceNaira) return fail(400, "400", "Insufficient balance");
 
       const processing = fault === "processing";
@@ -300,7 +300,7 @@ export class FakeNomba {
   ): Response {
     const merchantTxRef = body.merchantTxRef as string;
     const amount = body.amount as number;
-    if (this.transfers.has(merchantTxRef)) return fail(400, "400", "Suspected duplicate transaction");
+    if (this.transfers.has(merchantTxRef)) return fail(400, "400", "Unable to create a suspected duplicate transaction");
 
     const processing = fault === "processing";
     const transfer: Transfer = {

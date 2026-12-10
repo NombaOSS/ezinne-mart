@@ -22,12 +22,12 @@ test("the webhook payload and header format match the SDK's own verifyWebhook", 
   assert.equal(checkNombaWebhook({ rawBody, headers }).ok, true);
 });
 
-type Outcome = { kind: "success" } | { kind: "pending"; status?: string } | { kind: "failed"; error: { description?: string } };
+type Outcome = { kind: "success" } | { kind: "pending"; status?: string } | { kind: "failed"; error: { status?: number; description?: string } };
 
 const outcome = {
   onSuccess: (): Outcome => ({ kind: "success" }),
   onPending: ({ status }: { status?: string }): Outcome => ({ kind: "pending", status }),
-  onFailed: ({ error }: { error: { description?: string } }): Outcome => ({ kind: "failed", error }),
+  onFailed: ({ error }: { error: { status?: number; description?: string } }): Outcome => ({ kind: "failed", error }),
 };
 
 // `nomba` is an SDK client. `account` is a bank account it may look up and pay small
@@ -89,7 +89,11 @@ export function nombaContract(
     await nomba.transfers.bankTransfer<Outcome>(request, outcome);
     const second = (await nomba.transfers.bankTransfer<Outcome>(request, outcome)) as Outcome;
     assert.equal(second.kind, "failed");
-    assert.match((second as { kind: "failed"; error: { description?: string } }).error.description ?? "", /duplicate/i);
+    // Sandbox: HTTP 400 "Unable to create a suspected duplicate transaction". Check both, so the fake
+    // can't drift from either, and so sendPayout's 400 fallback stays grounded in what Nomba sends.
+    const { error } = second as { kind: "failed"; error: { status?: number; description?: string } };
+    assert.equal(error.status, 400);
+    assert.match(error.description ?? "", /duplicate/i);
   });
 
   test(`${name}: a virtual account's transactions come back as a well-shaped page`, async () => {
