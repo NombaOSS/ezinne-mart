@@ -101,8 +101,10 @@ async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   const confirmed = page.results?.find((t) => t.id === transaction.transactionId);
 
   if (!confirmed) {
-    console.warn(`Transaction ${sanitizeForLog(transaction.transactionId)} not yet visible on ${customer.account_number}, skipping for now`);
-    return;
+    // Usually Nomba just hasn't listed it yet. Throw, so the inbox tries again in 30 seconds
+    // instead of dropping a real payment. An event that never matches stops after the inbox's
+    // last attempt and waits there, with this error, for a person.
+    throw new Error(`Transaction ${sanitizeForLog(transaction.transactionId)} not found on ${customer.account_number} yet`);
   }
 
   if (confirmed.status !== "SUCCESS") {
