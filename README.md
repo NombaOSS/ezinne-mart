@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 3: How To Sell Airtime, Data and Electricity From a Wallet.** Spends a customer's wallet balance on airtime, data bundles and electricity, with every purchase landing in exactly one of three honest states: success, failed (refunded immediately), or pending (money held, nothing guessed).
+**Part 4: How To Take In-Store Payments With Nomba Terminals.** Pushes the exact sale amount to a card terminal so the cashier never types it, then confirms the payment by requerying Ezinne Mart's own reference instead of guessing.
 
 ## Running it
 
@@ -25,6 +25,8 @@ npx tsx --env-file=.env scripts/buy-airtime.ts <customerId> <phone> <MTN|GLO|AIR
 npx tsx --env-file=.env scripts/data-plans.ts <network>
 npx tsx --env-file=.env scripts/buy-data.ts <customerId> <phone> <network> <productId>
 npx tsx --env-file=.env scripts/pay-electricity.ts <customerId> <disco> <meterNumber> <PREPAID|POSTPAID> <amount>
+npx tsx --env-file=.env scripts/terminals.ts assign <serialNumber> "<label>"
+npx tsx --env-file=.env scripts/charge-at-counter.ts <terminalId> <amount>
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
