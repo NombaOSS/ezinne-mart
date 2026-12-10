@@ -104,3 +104,24 @@ test("a non-SUCCESS transaction is not credited", async () => {
   await deliver(nomba.sign(event));
   assert.equal(balanceOf(customer.customerId), 0);
 });
+
+test("a Checkout order paid by bank transfer is marked paid, not credited to a wallet", async () => {
+  const { db } = await import("../src/db.js");
+  const customer = customerWithVirtualAccount();
+  db.prepare(
+    "INSERT INTO orders (reference, customer_id, amount_kobo, payment_method, status) VALUES ('ezm-order-by-transfer', ?, 250000, 'card', 'AWAITING_PAYMENT')"
+  ).run(customer.customerId);
+  nomba.script("/v1/checkout/transaction", {
+    order: { orderReference: "ezm-order-by-transfer", amount: "2500.00" },
+    transactionDetails: { status: "PAYMENT SUCCESSFUL", paymentVendorReference: "vendor-ref-1" },
+  });
+
+  // Paid by transfer, so the event carries a VIRTUAL alias account as well as the order.
+  const event = nomba.receiveBankTransfer({ ...customer, amount: 2500 });
+  const withOrder = { ...event, data: { ...event.data, order: { orderReference: "ezm-order-by-transfer" } } };
+  await deliver(nomba.sign(withOrder));
+
+  const order = db.prepare("SELECT status FROM orders WHERE reference = 'ezm-order-by-transfer'").get() as { status: string };
+  assert.equal(order.status, "PAID");
+  assert.equal(balanceOf(customer.customerId), 0, "the order's money didn't also land in the wallet");
+});
