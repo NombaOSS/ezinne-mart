@@ -118,3 +118,48 @@ test("an order paid by transfer is marked paid, not credited to a wallet", async
   assert.equal(balanceOf(customer.id), 0, "the order's money didn't also land in the wallet");
   assert.equal(walletLookups, 0);
 });
+
+test("Nomba is asked about the hours around the payment, not a whole day", async () => {
+  insertCustomer("1000000005");
+  let asked: { dateFrom?: string; dateTo?: string } = {};
+  (nomba.transactions as { listVirtualAccountTransactions: unknown }).listVirtualAccountTransactions = async (params: {
+    dateFrom?: string;
+    dateTo?: string;
+  }) => {
+    asked = params;
+    return { results: [], cursor: "" };
+  };
+
+  await handleNombaEvent({
+    event_type: "payment_success",
+    data: {
+      transaction: {
+        transactionId: "tx-5",
+        aliasAccountType: "VIRTUAL",
+        aliasAccountNumber: "1000000005",
+        transactionAmount: 500,
+        time: "2026-12-08T10:00:00Z",
+      },
+    },
+  }).catch(() => {}); // Not found yet is fine here: this test is about the question asked.
+
+  assert.equal(asked.dateFrom, "2026-12-08T07:00:00");
+  assert.equal(asked.dateTo, "2026-12-08T13:00:00");
+});
+
+test("a webhook amount that disagrees with Nomba is logged as a security event", async () => {
+  insertCustomer("1000000006");
+  stubVirtualAccountTransactions([{ id: "tx-6", status: "SUCCESS", amount: "500.00" }]);
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = (message: string) => warnings.push(message);
+  try {
+    await handleNombaEvent({
+      event_type: "payment_success",
+      data: { transaction: { transactionId: "tx-6", aliasAccountType: "VIRTUAL", aliasAccountNumber: "1000000006", transactionAmount: 500000 } },
+    });
+  } finally {
+    console.warn = warn;
+  }
+  assert.ok(warnings.some((w) => w.startsWith("SECURITY: webhook said 500000, Nomba says 500.00 for tx-6")));
+});

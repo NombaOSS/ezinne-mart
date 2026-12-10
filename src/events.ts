@@ -73,6 +73,19 @@ export async function handleNombaEvent(event: NombaEvent): Promise<void> {
   console.log(`Ignoring ${safeEventTypeForLog(event.event_type)} event`);
 }
 
+// Nomba's list wants UTC times without a zone suffix: 2026-12-08T10:00:00.
+const nombaTime = (d: Date) => d.toISOString().slice(0, 19);
+
+// Three hours either side of when the payment says it happened (wide enough to absorb a timezone
+// mix-up), or the last six hours if that time is missing, unreadable, or in the future.
+function searchWindow(time: unknown): { dateFrom: string; dateTo: string } {
+  const now = Date.now();
+  const margin = 3 * 60 * 60 * 1000;
+  const parsed = typeof time === "string" ? Date.parse(time) : NaN;
+  const at = Number.isFinite(parsed) && parsed <= now ? parsed : now - margin;
+  return { dateFrom: nombaTime(new Date(at - margin)), dateTo: nombaTime(new Date(Math.min(at + margin, now))) };
+}
+
 async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   const customer = row<Pick<CustomerRow, "id" | "name" | "account_number"> | undefined>(
     db
@@ -88,12 +101,14 @@ async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   // The webhook's signature covers event_type, requestId and the transaction ID - not the
   // amount or the receiving account. So before crediting anything, ask Nomba directly: did this
   // transaction really land in this customer's account, for how much, and did it succeed?
-  const now = new Date();
-  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  // The SDK returns only the first page of an account's transactions, so search the hours
+  // around this payment rather than a whole day. The time comes from the unsigned body, but it
+  // only narrows the search: a wrong time can make us miss a payment, never credit a fake one.
+  const { dateFrom, dateTo } = searchWindow(transaction.time);
   const page = await nomba.transactions.listVirtualAccountTransactions({
     accountNumber: customer.account_number,
-    dateFrom: dayAgo.toISOString().slice(0, 19),
-    dateTo: now.toISOString().slice(0, 19),
+    dateFrom,
+    dateTo,
   });
   const confirmed = page.results?.find((t) => t.id === transaction.transactionId);
 
@@ -108,6 +123,12 @@ async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   }
 
   const amountKobo = toKobo(Number(confirmed.amount));
+  if (typeof transaction.transactionAmount === "number" && toKobo(transaction.transactionAmount) !== amountKobo) {
+    // We credit Nomba's amount either way, but someone should know a webhook disagreed with Nomba.
+    console.warn(
+      `SECURITY: webhook said ${sanitizeForLog(transaction.transactionAmount)}, Nomba says ${sanitizeForLog(confirmed.amount)} for ${sanitizeForLog(confirmed.id)}`
+    );
+  }
   const credited = walletFunded({
     customerId: customer.id,
     transactionId: confirmed.id,
