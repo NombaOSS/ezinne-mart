@@ -84,3 +84,37 @@ test("a non-SUCCESS transaction is not credited", async () => {
 
   assert.equal(balanceOf(customer.id), 0);
 });
+
+test("an order paid by transfer is marked paid, not credited to a wallet", async () => {
+  const customer = insertCustomer("1000000004");
+  db.prepare(
+    "INSERT INTO orders (reference, customer_id, amount_kobo, payment_method, status) VALUES ('ezm-order-transfer-1', ?, 250000, 'card', 'AWAITING_PAYMENT')"
+  ).run(customer.id);
+  (nomba.checkout as { fetchTransaction: unknown }).fetchTransaction = async () => ({
+    order: { orderReference: "ezm-order-transfer-1", amount: "2500.00" },
+    transactionDetails: { status: "PAYMENT SUCCESSFUL", paymentVendorReference: "vendor-ref-1" },
+  });
+  let walletLookups = 0;
+  (nomba.transactions as { listVirtualAccountTransactions: unknown }).listVirtualAccountTransactions = async () => {
+    walletLookups++;
+    return { results: [{ id: "tx-4", status: "SUCCESS", amount: "2500.00" }], cursor: "" };
+  };
+
+  await handleNombaEvent({
+    event_type: "payment_success",
+    data: {
+      order: { orderReference: "ezm-order-transfer-1" },
+      transaction: {
+        transactionId: "tx-4",
+        aliasAccountType: "VIRTUAL",
+        aliasAccountNumber: "1000000004",
+        transactionAmount: 2500,
+      },
+    },
+  });
+
+  const order = db.prepare("SELECT status FROM orders WHERE reference = 'ezm-order-transfer-1'").get() as { status: string };
+  assert.equal(order.status, "PAID");
+  assert.equal(balanceOf(customer.id), 0, "the order's money didn't also land in the wallet");
+  assert.equal(walletLookups, 0);
+});

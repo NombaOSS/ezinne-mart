@@ -50,16 +50,18 @@ export async function handleNombaEvent(event: NombaEvent): Promise<void> {
   const transaction = event.data?.transaction;
   const orderReference = event.data?.order?.orderReference;
 
-  if (event.event_type === "payment_success" && transaction?.aliasAccountType === "VIRTUAL") {
-    return fundWallet(transaction);
-  }
-
+  // Orders first: a Checkout order paid by bank transfer can also arrive with a VIRTUAL alias
+  // account, and it must be marked paid, not credited to a wallet.
   if (event.event_type === "payment_success" && orderReference?.startsWith("ezm-order-")) {
     return confirmCardPayment(orderReference);
   }
 
   if (event.event_type === "payment_success" && orderReference?.startsWith("ezm-sub-") && orderReference.endsWith("-first")) {
     return saveCardFromWebhook(event);
+  }
+
+  if (event.event_type === "payment_success" && transaction?.aliasAccountType === "VIRTUAL") {
+    return fundWallet(transaction);
   }
 
   // payout_success, payout_failed, payout_refund: a doorbell, not the truth. Ask Nomba.
