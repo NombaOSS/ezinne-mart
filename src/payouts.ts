@@ -216,6 +216,8 @@ export async function sendPayout(ref: string): Promise<string | null> {
         onFailed: ({ error }) => {
           // A repeat of a reference Nomba has already seen comes back as a rejection.
           // That is not "it failed": the original may be processing. Treat it as unknown.
+          // Nomba answers HTTP 400 "Unable to create a suspected duplicate transaction", so don't rely
+          // on the wording alone.
           // The same goes for any rejection on a resend (attempts > 1, from a TokenError retry or
           // resolvePayouts resending after a 404): a 4xx here says nothing about whether the very
           // first attempt actually landed, so it's never safe to call this FAILED.
