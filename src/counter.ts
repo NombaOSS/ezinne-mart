@@ -25,6 +25,12 @@ export interface CounterSaleRow {
 
 const setStatus = db.prepare("UPDATE counter_sales SET status = ? WHERE merchant_tx_ref = ?");
 
+export function isCounterSaleInFlight(merchantTxRef: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM counter_sales WHERE merchant_tx_ref = ? AND status = 'WAITING_FOR_CARD'").get(merchantTxRef)
+  );
+}
+
 function markPaid(merchantTxRef: string): void {
   const sale = row<CounterSaleRow>(db.prepare("SELECT * FROM counter_sales WHERE merchant_tx_ref = ?").get(merchantTxRef));
   atomically(() => {
