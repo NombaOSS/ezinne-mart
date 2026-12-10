@@ -8,7 +8,7 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 ## Status
 
-**Part 2: How To Give Each Customer a Dedicated Virtual Account.** Adds a SQLite-backed customer table and wallet ledger, an onboarding script that's safe to re-run, and a webhook server that credits a customer's wallet the moment a transfer lands.
+**Part 3: How To Sell Airtime, Data and Electricity From a Wallet.** Spends a customer's wallet balance on airtime, data bundles and electricity, with every purchase landing in exactly one of three honest states: success, failed (refunded immediately), or pending (money held, nothing guessed).
 
 ## Running it
 
@@ -21,6 +21,10 @@ npx tsx --env-file=.env scripts/check-payments.ts <accountNumber>
 npx tsx --env-file=.env scripts/add-customer.ts "Full Name" email@example.com
 npx tsx --env-file=.env src/server.ts   # needs a tunnel (ngrok) to receive real webhooks
 npx tsx --env-file=.env scripts/wallet.ts <customerId>
+npx tsx --env-file=.env scripts/buy-airtime.ts <customerId> <phone> <MTN|GLO|AIRTEL|9MOBILE> <amount>
+npx tsx --env-file=.env scripts/data-plans.ts <network>
+npx tsx --env-file=.env scripts/buy-data.ts <customerId> <phone> <network> <productId>
+npx tsx --env-file=.env scripts/pay-electricity.ts <customerId> <disco> <meterNumber> <PREPAID|POSTPAID> <amount>
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.
