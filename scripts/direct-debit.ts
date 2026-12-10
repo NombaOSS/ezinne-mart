@@ -1,3 +1,4 @@
+import { debitMandateThisWeek } from "../src/direct-debits.js";
 import { nomba } from "../src/nomba.js";
 
 const [command, ...args] = process.argv.slice(2);
@@ -29,12 +30,15 @@ switch (command) {
     break;
   }
   case "debit": {
-    // debitMandate has no reference field to make a retry idempotent: the SDK generates a
-    // random tracking id internally. If the outcome comes back unknown (OutcomeUnknownError),
-    // check the mandate's status before calling this again, never retry blind.
+    // Debits at most once a week per mandate, and only once the mandate is ready. debitMandate has
+    // no reference field to make a retry safe, so src/direct-debits.ts keeps its own record.
     const [mandateId, amount] = args;
-    const result = await nomba.directDebits.debitMandate({ mandateId: mandateId!, amount: amount! });
-    console.log(`${result.mandateId}  ${result.status}  ${result.message ?? ""}`);
+    const { outcome, detail } = await debitMandateThisWeek(mandateId!, Number(amount));
+    console.log(`${mandateId}  ${outcome}  ${detail}`);
+    if (outcome === "UNKNOWN") {
+      console.log("Nomba may have debited the customer. Check before trying again; this week stays blocked until you do.");
+    }
+    if (outcome === "FAILED" || outcome === "UNKNOWN") process.exitCode = 1;
     break;
   }
   default: {
