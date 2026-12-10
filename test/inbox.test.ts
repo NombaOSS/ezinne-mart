@@ -77,3 +77,31 @@ test("processInbox ignores a concurrent call instead of processing the same row 
   };
   assert.ok(row.processed_at);
 });
+
+test("a payment Nomba hasn't listed yet is credited on the inbox's next try", async () => {
+  db.prepare("INSERT INTO customers (name, email, account_ref, account_number) VALUES (?, ?, ?, ?)").run(
+    "Bayo Ade",
+    "bayo@example.com",
+    "ref-late",
+    "1000000098"
+  );
+  const { balanceOf } = await import("../src/wallet.js");
+  const customer = db.prepare("SELECT id FROM customers WHERE account_number = '1000000098'").get() as { id: number };
+  let listed: Array<Record<string, unknown>> = [];
+  (nomba.transactions as { listVirtualAccountTransactions: unknown }).listVirtualAccountTransactions = async () => ({
+    results: listed,
+    cursor: "",
+  });
+  saveEvent({
+    event_type: "payment_success",
+    requestId: "req-late",
+    data: { transaction: { transactionId: "tx-late", aliasAccountType: "VIRTUAL", aliasAccountNumber: "1000000098", transactionAmount: 700 } },
+  });
+
+  await processInbox(); // Nomba hasn't listed it yet.
+  assert.equal(balanceOf(customer.id), 0);
+
+  listed = [{ id: "tx-late", status: "SUCCESS", amount: "700.00" }];
+  await processInbox(); // The retry finds it.
+  assert.equal(balanceOf(customer.id), 70000);
+});

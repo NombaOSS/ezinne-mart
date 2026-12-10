@@ -47,21 +47,24 @@ test("fundWallet credits what Nomba confirms, not the unsigned webhook amount", 
   assert.equal(balanceOf(customer.id), 50000, "credited Nomba's confirmed ₦500, not the forged amount");
 });
 
-test("a transaction Nomba cannot confirm is not credited", async () => {
+test("a transaction Nomba cannot confirm yet is not credited, and fails so the inbox retries", async () => {
   const customer = insertCustomer("1000000002");
   stubVirtualAccountTransactions([]);
 
-  await handleNombaEvent({
-    event_type: "payment_success",
-    data: {
-      transaction: {
-        transactionId: "tx-2",
-        aliasAccountType: "VIRTUAL",
-        aliasAccountNumber: "1000000002",
-        transactionAmount: 500,
+  await assert.rejects(
+    handleNombaEvent({
+      event_type: "payment_success",
+      data: {
+        transaction: {
+          transactionId: "tx-2",
+          aliasAccountType: "VIRTUAL",
+          aliasAccountNumber: "1000000002",
+          transactionAmount: 500,
+        },
       },
-    },
-  });
+    }),
+    /not found/
+  );
 
   assert.equal(balanceOf(customer.id), 0);
 });
