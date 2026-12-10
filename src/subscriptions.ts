@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { db, row } from "./db.js";
+import { cardSale } from "./accounting.js";
+import { atomically, db, row } from "./db.js";
 import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
 import type { NombaEvent } from "./events.js";
@@ -230,11 +231,14 @@ async function confirmCharge(sub: SubscriptionRow, orderReference: string): Prom
   // Count the next charge from today, not from the (possibly stale) next_charge_on it was due
   // on: a late confirmation or a cron outage longer than a week must not land in the past.
   const next = addDays(today(), 7);
-  db.prepare(
-    `UPDATE subscriptions
-     SET status = 'ACTIVE', next_charge_on = ?, attempt = 0, pending_reference = NULL, pending_transaction_id = NULL, otp_requested_at = NULL
-     WHERE id = ?`
-  ).run(next, sub.id);
+  atomically(() => {
+    db.prepare(
+      `UPDATE subscriptions
+       SET status = 'ACTIVE', next_charge_on = ?, attempt = 0, pending_reference = NULL, pending_transaction_id = NULL, otp_requested_at = NULL
+       WHERE id = ?`
+    ).run(next, sub.id);
+    cardSale({ reference: orderReference, amountKobo: sub.amount_kobo, description: `Subscription charge: ${sub.basket}` });
+  });
   console.log(`Subscription ${sub.id}: charged ${formatNaira(sub.amount_kobo)} for ${sub.basket}. Next: ${next}`);
   return true;
 }

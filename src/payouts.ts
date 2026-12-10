@@ -1,6 +1,7 @@
 import { isPending, NombaError, TokenError } from "@nomba/node-sdk";
+import { deliveryEarned, payoutRefunded, payoutSent, payoutSettled } from "./accounting.js";
 import { atomically, db, row } from "./db.js";
-import { formatNaira, toNaira } from "./money.js";
+import { formatNaira, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
 
 db.exec(`
@@ -57,6 +58,13 @@ function setStatus(ref: string, status: string, lastError: string | null = null)
   ).run(status, lastError, ref);
 }
 
+function settle(ref: string, amountKobo: number, feeNaira?: number): void {
+  atomically(() => {
+    setStatus(ref, "SUCCESS");
+    payoutSettled({ ref, amountKobo, feeKobo: toKobo(feeNaira ?? 0) });
+  });
+}
+
 // Pay the name the bank has on file, not the name the rider typed.
 export async function addRider({
   name,
@@ -75,6 +83,15 @@ export async function addRider({
     .prepare("INSERT INTO riders (name, account_number, bank_code, account_name) VALUES (?, ?, ?, ?)")
     .run(name, accountNumber, bankCode, account.accountName);
   return { id: Number(lastInsertRowid), accountName: account.accountName };
+}
+
+export function recordDelivery({ riderId, feeNaira, date }: { riderId: number; feeNaira: number; date: string }): void {
+  atomically(() => {
+    const { lastInsertRowid: deliveryId } = db
+      .prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (?, ?, ?)")
+      .run(riderId, toKobo(feeNaira), date);
+    deliveryEarned({ deliveryId: Number(deliveryId), riderId, feeKobo: toKobo(feeNaira) });
+  });
 }
 
 // One payout per rider per day. The reference is derived from that intent, so running this
@@ -103,6 +120,10 @@ export function createDailyPayouts(date: string): string[] {
       const existing = row<Pick<PayoutRow, "status"> | undefined>(
         db.prepare("SELECT status FROM payouts WHERE merchant_tx_ref = ?").get(ref)
       );
+      // Each ledger posting's reference is scoped to the delivery ids it covers, so folding more
+      // deliveries into a payout - or rolling them into a late one - posts its own entry instead
+      // of colliding with (and being silently dropped as a duplicate of) an earlier posting.
+      const postingRef = `${ref}:sent:${ids.join("-")}`;
 
       if (!existing) {
         db.prepare("INSERT INTO payouts (merchant_tx_ref, rider_id, amount_kobo, status) VALUES (?, ?, ?, 'CREATED')").run(
@@ -110,10 +131,12 @@ export function createDailyPayouts(date: string): string[] {
           riderId,
           amountKobo
         );
+        payoutSent({ ref: postingRef, riderId, amountKobo });
         created.push(ref);
       } else if (existing.status === "CREATED") {
         // Not sent yet: safe to fold a late delivery straight into the same payout.
         db.prepare("UPDATE payouts SET amount_kobo = amount_kobo + ? WHERE merchant_tx_ref = ?").run(amountKobo, ref);
+        payoutSent({ ref: postingRef, riderId, amountKobo });
       } else {
         // The day's payout already started moving. Roll the late delivery into a new payout
         // instead of leaving it with a NULL payout_ref forever.
@@ -126,6 +149,7 @@ export function createDailyPayouts(date: string): string[] {
           riderId,
           amountKobo
         );
+        payoutSent({ ref: lateRef, riderId, amountKobo });
         created.push(lateRef);
         db.prepare(`UPDATE deliveries SET payout_ref = ? WHERE id IN (${ids.map(() => "?").join(",")})`).run(lateRef, ...ids);
         continue;
@@ -164,8 +188,8 @@ export async function sendPayout(ref: string): Promise<string | null> {
         narration: `Deliveries ${ref.slice(-10)}`,
       },
       {
-        onSuccess: () => {
-          setStatus(ref, "SUCCESS");
+        onSuccess: (data) => {
+          settle(ref, payout.amount_kobo, data.fee);
           return "SUCCESS";
         },
         onPending: ({ status, cause }) => {
@@ -263,11 +287,14 @@ async function resolveOnePayout(payout: PayoutRow): Promise<void> {
 
   const status = transaction.status?.toUpperCase();
   if (status === "SUCCESS") {
-    setStatus(ref, "SUCCESS");
+    settle(ref, payout.amount_kobo, transaction.fixedCharge);
   } else if (status === "REFUND") {
     // The money is back in our Nomba wallet. The rider is still owed, but paying again
     // is a NEW payment with a NEW reference, after someone checks the account details.
-    setStatus(ref, "REFUNDED");
+    atomically(() => {
+      setStatus(ref, "REFUNDED");
+      payoutRefunded({ ref, riderId: payout.rider_id, amountKobo: payout.amount_kobo });
+    });
   } else if (status === "CANCELLED") {
     setStatus(ref, "NEEDS_REVIEW", "Cancelled by Nomba: contact support");
   } else if (status === "PENDING_BILLING" || status === "PAYMENT_FAILED" || status === "REVERSED_BY_VENDOR") {

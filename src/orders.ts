@@ -1,4 +1,5 @@
 import { TokenError } from "@nomba/node-sdk";
+import { cardRefund, cardSale } from "./accounting.js";
 import { atomically, db, row } from "./db.js";
 import { formatNaira, parseAmountToKobo, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -108,10 +109,13 @@ export async function confirmCardPayment(reference: string): Promise<void> {
   const nombaTransactionId = check.transactionDetails?.paymentVendorReference;
 
   if (paid && rightAmount && nombaTransactionId) {
-    db.prepare("UPDATE orders SET status = 'PAID', nomba_transaction_id = ? WHERE reference = ?").run(
-      nombaTransactionId,
-      reference
-    );
+    atomically(() => {
+      db.prepare("UPDATE orders SET status = 'PAID', nomba_transaction_id = ? WHERE reference = ?").run(
+        nombaTransactionId,
+        reference
+      );
+      cardSale({ reference, amountKobo: order.amount_kobo, description: "Card order paid" });
+    });
     console.log(`Order ${reference} paid: ${formatNaira(order.amount_kobo)}`);
   } else {
     console.warn(`Order ${reference} webhook did not match Nomba's record, not marking as paid`);
@@ -194,14 +198,16 @@ export async function refundOrder(
         bankCode,
       },
       {
-        onSuccess: () => {
-          db.prepare("UPDATE orders SET refunded_kobo = refunded_kobo + ?, status = ? WHERE reference = ?").run(
-            refundKobo,
-            refundedStatus,
-            reference
-          );
-          return refundedStatus;
-        },
+        onSuccess: () =>
+          atomically(() => {
+            cardRefund({ reference: `${reference}:refund:${order.refunded_kobo}`, amountKobo: refundKobo });
+            db.prepare("UPDATE orders SET refunded_kobo = refunded_kobo + ?, status = ? WHERE reference = ?").run(
+              refundKobo,
+              refundedStatus,
+              reference
+            );
+            return refundedStatus;
+          }),
         onPending: () => "REFUND_PENDING", // Stay locked. Check on it before trying again.
         onFailed: ({ error }) => {
           setStatus(reference, order.status); // Unlock: nothing happened.

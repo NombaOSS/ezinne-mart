@@ -1,10 +1,10 @@
+import { walletFunded } from "./accounting.js";
 import { db, row } from "./db.js";
 import type { CustomerRow } from "./db.js";
 import { formatNaira, toKobo } from "./money.js";
 import { nomba } from "./nomba.js";
 import { confirmCardPayment } from "./orders.js";
 import { saveCardFromWebhook } from "./subscriptions.js";
-import { credit } from "./wallet.js";
 
 // The shape of the fields Ezinne Mart reads off a Nomba webhook event. Only event_type,
 // requestId and a handful of transaction fields are covered by the signature (see Part 5 /
@@ -101,7 +101,12 @@ async function fundWallet(transaction: NombaTransactionEvent): Promise<void> {
   }
 
   const amountKobo = toKobo(Number(confirmed.amount));
-  const credited = credit(customer.id, amountKobo, "wallet_funding", confirmed.id);
+  const credited = walletFunded({
+    customerId: customer.id,
+    transactionId: confirmed.id,
+    amountKobo,
+    feeKobo: toKobo(Number(confirmed.fixedCharge ?? 0)),
+  });
 
   console.log(
     credited

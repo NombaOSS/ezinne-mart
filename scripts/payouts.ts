@@ -1,6 +1,5 @@
 import { db } from "../src/db.js";
-import { toKobo } from "../src/money.js";
-import { addRider, createDailyPayouts, describePayouts, resolvePayouts, sendPayout } from "../src/payouts.js";
+import { addRider, createDailyPayouts, describePayouts, recordDelivery, resolvePayouts, sendPayout } from "../src/payouts.js";
 
 const [command, ...args] = process.argv.slice(2);
 
@@ -17,11 +16,7 @@ switch (command) {
       console.error("Usage: npx tsx --env-file=.env scripts/payouts.ts delivery <riderId> <fee> <YYYY-MM-DD>");
       process.exit(1);
     }
-    db.prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (?, ?, ?)").run(
-      Number(riderId),
-      toKobo(Number(fee)),
-      date
-    );
+    recordDelivery({ riderId: Number(riderId), feeNaira: Number(fee), date });
     console.log(`Delivery recorded for rider #${riderId}`);
     break;
   }

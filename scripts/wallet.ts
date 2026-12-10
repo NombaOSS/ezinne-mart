@@ -1,4 +1,4 @@
-import { type CustomerRow, db, row, type WalletEntryRow } from "../src/db.js";
+import { type CustomerRow, db, row } from "../src/db.js";
 import { formatNaira } from "../src/money.js";
 import { balanceOf } from "../src/wallet.js";
 
@@ -11,10 +11,18 @@ if (!customer) {
 
 console.log(`${customer.name}'s wallet: ${formatNaira(balanceOf(customerId))}\n`);
 
-const entries = row<WalletEntryRow[]>(
-  db.prepare("SELECT * FROM wallet_entries WHERE customer_id = ? ORDER BY id").all(customerId)
+const entries = row<{ created_at: string; description: string; direction: "debit" | "credit"; amount_kobo: number }[]>(
+  db
+    .prepare(
+      `SELECT t.created_at, t.description, e.direction, e.amount_kobo
+       FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
+       WHERE e.account_code = ? ORDER BY e.id`
+    )
+    .all(`customer_wallet:${customerId}`)
 );
 
 for (const entry of entries) {
-  console.log(`${entry.created_at}  ${formatNaira(entry.amount_kobo).padStart(14)}  ${entry.reason}`);
+  // A wallet is money Ezinne Mart owes the customer: credits add to it, debits take from it.
+  const signed = entry.direction === "credit" ? entry.amount_kobo : -entry.amount_kobo;
+  console.log(`${entry.created_at}  ${formatNaira(signed).padStart(14)}  ${entry.description}`);
 }
