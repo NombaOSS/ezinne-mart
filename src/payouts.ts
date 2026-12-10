@@ -204,7 +204,10 @@ export async function sendPayout(ref: string): Promise<string | null> {
         onFailed: ({ error }) => {
           // A repeat of a reference Nomba has already seen comes back as a rejection.
           // That is not "it failed": the original may be processing. Treat it as unknown.
-          if (/duplicate/i.test(error.description ?? "")) {
+          // Nomba answers HTTP 400 "Unable to create a suspected duplicate transaction". Don't rely on
+          // the wording alone: a 400 on a reference we have already sent is treated the same way.
+          const sentBefore = payout.attempts > 1;
+          if (/duplicate/i.test(error.description ?? "") || (error.status === 400 && sentBefore)) {
             setStatus(ref, "UNKNOWN", error.description);
             return "UNKNOWN";
           }
