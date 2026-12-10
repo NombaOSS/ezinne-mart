@@ -12,3 +12,7 @@ test("a sale already settled returns its saved status without calling Nomba agai
 
   assert.equal(await checkCounterSale("ezm-counter-1"), "PAID");
 });
+
+test("checking an unknown reference fails with a clear error, not a crash", async () => {
+  await assert.rejects(() => checkCounterSale("ezm-counter-does-not-exist"), /No counter sale with reference/);
+});
