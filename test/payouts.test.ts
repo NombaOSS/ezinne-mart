@@ -169,3 +169,25 @@ test("a REFUND requery marks the payout refunded, not success", async () => {
   const payout = db.prepare("SELECT status FROM payouts WHERE merchant_tx_ref = ?").get(ref) as { status: string };
   assert.equal(payout.status, "REFUNDED");
 });
+
+test("a 400 on a resend is treated as a possible duplicate, whatever the wording", async () => {
+  db.prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (1, 40000, '2026-12-20')").run();
+  const [ref] = createDailyPayouts("2026-12-20");
+  // The first attempt went out, and its answer was lost.
+  db.prepare("UPDATE payouts SET attempts = 1 WHERE merchant_tx_ref = ?").run(ref!);
+
+  nomba.transfers.bankTransfer = (async (_params: unknown, options: { onFailed?: (info: unknown) => unknown }) =>
+    options.onFailed?.({ error: new NombaError(400, "400", "Transaction rejected"), code: "400" })) as typeof nomba.transfers.bankTransfer;
+
+  assert.equal(await sendPayout(ref!), "UNKNOWN", "not FAILED: the original may still be processing");
+});
+
+test("a 400 on the very first send is a real rejection", async () => {
+  db.prepare("INSERT INTO deliveries (rider_id, fee_kobo, delivered_on) VALUES (1, 40000, '2026-12-21')").run();
+  const [ref] = createDailyPayouts("2026-12-21");
+
+  nomba.transfers.bankTransfer = (async (_params: unknown, options: { onFailed?: (info: unknown) => unknown }) =>
+    options.onFailed?.({ error: new NombaError(400, "400", "Invalid account"), code: "400" })) as typeof nomba.transfers.bankTransfer;
+
+  assert.equal(await sendPayout(ref!), "FAILED");
+});
