@@ -10,6 +10,8 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 **Deep dive 5: Branches With Sub-Accounts.** `src/branches.ts` gives each branch its own Nomba sub-account (opened on the dashboard, registered and checked by code), its own cash (`nomba_balance:<branch>`) and revenue (`sales_revenue:<branch>`) accounts in the one ledger, and its own terminals, requeried on the sub-account rather than the parent. A daily sweep moves a branch's takings above its float up to HQ, or tops a branch below its float back up, using the same intent-based references, claim-then-send and in-flight account pattern as rider payouts. `branchReport()` compares every branch's sub-account balance with the ledger at a glance.
 
+**Deep dive 6: Webhook Security In Depth.** Nomba signs `event_type`, `requestId` and a handful of transaction fields — never the amount, the receiving account, or a tokenized card's key. `src/webhook-security.ts` verifies the sender (timing-safe, case-sensitive signature check, a 5-minute `nomba-timestamp` tolerance, and support for rotating `NOMBA_WEBHOOK_SECRETS` with a warning when the old key is still in use), and `src/server.ts` caps the webhook body at 64kb. Verifying the sender only proves a genuine event exists, not that its unsigned fields are true, so `fundWallet` in `src/events.ts` now confirms the real amount with `nomba.transactions.listVirtualAccountTransactions` before crediting, and `saveCardFromWebhook` in `src/subscriptions.ts` confirms the order with `nomba.checkout.fetchTransaction` and only ever saves a card token Nomba itself lists — never one read back from the webhook body.
+
 ## Running it
 
 ```bash
