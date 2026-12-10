@@ -173,3 +173,10 @@ export function trialBalance(): TrialBalanceRow[] {
       .all()
   );
 }
+
+// Every debit should equal every credit, system-wide. One place to check it, instead of each
+// caller summing trialBalance() itself.
+export function ledgerBalanced(): boolean {
+  const rows = trialBalance();
+  return rows.reduce((s, r) => s + r.debits, 0) === rows.reduce((s, r) => s + r.credits, 0);
+}

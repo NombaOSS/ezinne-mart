@@ -12,6 +12,8 @@ This repository holds **example code only**. The SDK itself lives at [NombaOSS/n
 
 **Deep dive 6: Webhook Security In Depth.** Nomba signs `event_type`, `requestId` and a handful of transaction fields — never the amount, the receiving account, or a tokenized card's key. `src/webhook-security.ts` verifies the sender (timing-safe, case-sensitive signature check, a 5-minute `nomba-timestamp` tolerance, and support for rotating `NOMBA_WEBHOOK_SECRETS` with a warning when the old key is still in use), and `src/server.ts` caps the webhook body at 64kb. Verifying the sender only proves a genuine event exists, not that its unsigned fields are true, so `fundWallet` in `src/events.ts` now confirms the real amount with `nomba.transactions.listVirtualAccountTransactions` before crediting, and `saveCardFromWebhook` in `src/subscriptions.ts` confirms the order with `nomba.checkout.fetchTransaction` and only ever saves a card token Nomba itself lists — never one read back from the webhook body.
 
+**Deep dive 7: Running Nomba In Production.** Ezinne Mart now runs as more than one process. `src/token-store.ts`'s `SqliteTokenStore` and `src/locks.ts`'s `withLock` share one Nomba session across every process, instead of each logging the others out; `src/config.ts` checks every setting at startup and stops with a clear message, secrets masked, instead of failing on a customer's payment; `src/observability.ts` gives one structured JSON log line per Nomba call and per money-moving outcome. `scripts/job.ts` wraps a scheduled script in `runExclusive` so two servers' cron can't run the same job twice, and `scripts/health.ts` checks the things that mean money is stuck (a stalled inbox, unsure payouts or sweeps, an unbalanced ledger) in one place. `src/server.ts` adds a `/health` endpoint and shuts down gracefully on `SIGTERM`, finishing in-flight requests instead of cutting them off mid-deploy.
+
 ## Running it
 
 ```bash
@@ -67,6 +69,8 @@ npx tsx --env-file=.env scripts/branches.ts charge <code> <terminalId> <amount>
 npx tsx --env-file=.env scripts/branches.ts balance <YYYY-MM-DD> <code> [code...]
 npx tsx --env-file=.env scripts/branches.ts resolve
 npx tsx --env-file=.env scripts/branches.ts   # report
+npx tsx --env-file=.env scripts/job.ts reconcile-books run <YYYY-MM-DD>   # runs a script behind a cross-process lock; point cron at this
+npx tsx --env-file=.env scripts/health.ts      # exit 0 all fine, 1 needs a look, 2 wake someone up
 ```
 
 `npm run build` type-checks and compiles to `dist/`. `npm test` runs the test suite.

@@ -1,6 +1,8 @@
 import express from "express";
+import { describeConfig } from "./config.js";
 import { db, row } from "./db.js";
 import { processInbox, saveEvent } from "./inbox.js";
+import { log } from "./observability.js";
 import type { NombaEvent } from "./events.js";
 import { resendSubscriptionOtp, submitSubscriptionOtp, type SubscriptionRow } from "./subscriptions.js";
 import { checkNombaWebhook } from "./webhook-security.js";
@@ -69,7 +71,7 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   });
 
   if (!check.ok) {
-    console.warn(`Rejected webhook: ${check.reason}`);
+    log("webhook_rejected", { reason: check.reason });
     return res.sendStatus(401);
   }
 
@@ -78,19 +80,72 @@ app.post("/webhooks/nomba", express.raw({ type: "application/json", limit: "64kb
   try {
     isNew = saveEvent(JSON.parse(req.body.toString("utf8")) as NombaEvent);
   } catch (error) {
-    console.error("Rejected webhook: could not save it", error);
+    log("webhook_save_failed", { message: error instanceof Error ? error.message : String(error) });
     return res.sendStatus(400);
   }
   res.sendStatus(200);
 
-  if (isNew) setImmediate(() => processInbox().catch((error) => console.error("processInbox failed:", error)));
+  if (isNew) setImmediate(runInbox);
 });
+
+// For the load balancer: is this instance able to take traffic?
+// Keep it cheap. It checks the database answers; it doesn't call Nomba.
+let shuttingDown = false;
+app.get("/health", (_req, res) => {
+  if (shuttingDown) return res.status(503).json({ status: "shutting_down" });
+  db.prepare("SELECT 1").get();
+  res.json({ status: "ok" });
+});
+
+function logInboxFailure(error: unknown): void {
+  log("inbox_process_failed", { message: error instanceof Error ? error.message : String(error) });
+}
+
+// Every inbox run in progress, so shutdown can wait for money work to finish.
+const inboxRuns = new Set<Promise<void>>();
+function runInbox(): void {
+  if (shuttingDown) return; // The next instance picks it up from the inbox.
+  const run = processInbox()
+    .catch(logInboxFailure)
+    .finally(() => inboxRuns.delete(run));
+  inboxRuns.add(run);
+}
 
 // Retry anything that failed, every 30 seconds.
-setInterval(() => processInbox().catch((error) => console.error("processInbox failed:", error)), 30_000);
+const retries = setInterval(runInbox, 30_000);
 
 const port = process.env.PORT ?? 3000;
-app.listen(port, () => {
-  console.log(`Ezinne Mart is listening on http://localhost:${port}`);
-  processInbox().catch((error) => console.error("processInbox failed:", error)); // Catch up on anything saved before a restart.
+const server = app.listen(port, () => {
+  log("server_started", { port, ...describeConfig() });
+  runInbox(); // Catch up on anything saved before a restart.
 });
+
+// How long /health answers 503 before we stop taking connections. Long enough for the load
+// balancer's health checks to notice and stop sending this instance new requests.
+const DRAIN_MS = 10_000;
+// The platform kills the process 30 seconds after SIGTERM; give up a little before that.
+const HARD_STOP_MS = 25_000;
+
+// On deploy, the platform sends SIGTERM. Fail /health so the load balancer drains us, then stop
+// taking connections, let the requests in progress finish, and wait for any inbox run that is
+// moving money. Webhooks Nomba sent us are already saved in the inbox, so the next instance picks
+// up anything we didn't get to.
+// Don't call nomba.revokeToken() here: the token is shared, and revoking it would
+// log out every other instance.
+function shutDown(signal: NodeJS.Signals) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("server_stopping", { signal });
+  clearInterval(retries);
+  setTimeout(() => process.exit(1), HARD_STOP_MS).unref(); // Don't hang forever.
+
+  setTimeout(() => {
+    server.close(async () => {
+      await Promise.allSettled([...inboxRuns]);
+      log("server_stopped", { signal });
+      process.exit(0);
+    });
+  }, DRAIN_MS);
+}
+process.on("SIGTERM", shutDown);
+process.on("SIGINT", shutDown);
