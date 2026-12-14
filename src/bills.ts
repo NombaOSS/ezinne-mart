@@ -40,9 +40,19 @@ const setStatus = db.prepare("UPDATE bill_purchases SET status = ?, details = ? 
 // Only a purchase still in flight can be marked done. Without this, a late failure (or a
 // duplicate webhook/requery) for a purchase already SUCCESS would refund a customer who also
 // kept the airtime, or re-run a terminal transition a second time.
+export const IN_FLIGHT_BILL_STATUSES = ["PROCESSING", "PENDING"];
+
 const setStatusIfInFlight = db.prepare(
   "UPDATE bill_purchases SET status = ?, details = ? WHERE merchant_tx_ref = ? AND status IN ('PROCESSING', 'PENDING')"
 );
+
+export function isBillInFlight(merchantTxRef: string): boolean {
+  return Boolean(
+    db
+      .prepare(`SELECT 1 FROM bill_purchases WHERE merchant_tx_ref = ? AND status IN (${IN_FLIGHT_BILL_STATUSES.map(() => "?").join(",")})`)
+      .get(merchantTxRef, ...IN_FLIGHT_BILL_STATUSES)
+  );
+}
 
 export function markBillSucceeded(merchantTxRef: string, details?: unknown): void {
   const purchase = row<BillPurchaseRow>(

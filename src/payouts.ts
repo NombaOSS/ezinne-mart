@@ -52,6 +52,17 @@ export interface PayoutRow {
 
 const MAX_ATTEMPTS = 3;
 
+// Sent to Nomba and still waiting to hear back - not yet settled, not yet known to have failed.
+export const IN_FLIGHT_PAYOUT_STATUSES = ["SENDING", "PENDING", "UNKNOWN"];
+
+export function isPayoutInFlight(ref: string): boolean {
+  return Boolean(
+    db
+      .prepare(`SELECT 1 FROM payouts WHERE merchant_tx_ref = ? AND status IN (${IN_FLIGHT_PAYOUT_STATUSES.map(() => "?").join(",")})`)
+      .get(ref, ...IN_FLIGHT_PAYOUT_STATUSES)
+  );
+}
+
 function setStatus(ref: string, status: string, lastError: string | null = null): void {
   db.prepare(
     "UPDATE payouts SET status = ?, last_error = ?, updated_at = datetime('now') WHERE merchant_tx_ref = ?"
