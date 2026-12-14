@@ -29,8 +29,14 @@ db.exec(`
 const MAX_ATTEMPTS = 3;
 
 // Sent to Nomba and still waiting to hear back - not yet settled, not yet known to have failed.
+export const IN_FLIGHT_SWEEP_STATUSES = ["SENDING", "UNKNOWN"];
+
 export function isSweepInFlight(ref: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sweeps WHERE merchant_tx_ref = ? AND status IN ('SENDING', 'UNKNOWN')").get(ref));
+  return Boolean(
+    db
+      .prepare(`SELECT 1 FROM sweeps WHERE merchant_tx_ref = ? AND status IN (${IN_FLIGHT_SWEEP_STATUSES.map(() => "?").join(",")})`)
+      .get(ref, ...IN_FLIGHT_SWEEP_STATUSES)
+  );
 }
 
 export interface BranchRow {

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 process.env.DATABASE_PATH = ":memory:";
-process.env.NOMBA_ACCOUNT_ID = "hq-account";
+process.env.NOMBA_CLIENT_ID ??= "test-client";
+process.env.NOMBA_CLIENT_SECRET ??= "test-secret";
+process.env.NOMBA_ACCOUNT_ID ??= "00000000-0000-0000-0000-000000000000";
 const { db } = await import("../src/db.js");
 const { balanceOf } = await import("../src/ledger.js");
 const { nomba } = await import("../src/nomba.js");

@@ -1,5 +1,7 @@
 import { db, row } from "./db.js";
 import { handleNombaEvent, type NombaEvent } from "./events.js";
+import { runExclusive } from "./locks.js";
+import { log } from "./observability.js";
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS webhook_inbox (
@@ -40,15 +42,12 @@ export function saveEvent(event: NombaEvent): boolean {
 
 const MAX_ATTEMPTS = 10;
 
-let processing = false;
-
 // Handles every saved event that hasn't been handled yet, oldest first. Guarded against
-// overlapping runs: from Part 6 the handlers do network I/O, so a slow run and the next
-// interval tick could otherwise process the same row at the same time.
+// overlapping runs with a cross-process lock: in production more than one instance (and
+// within one instance, the retry interval and a webhook's setImmediate) could otherwise
+// process the same row at the same time, since the handlers do network I/O.
 export async function processInbox(): Promise<void> {
-  if (processing) return;
-  processing = true;
-  try {
+  await runExclusive("inbox", async () => {
     const pending = row<WebhookInboxRow[]>(
       db
         .prepare(`SELECT * FROM webhook_inbox WHERE processed_at IS NULL AND attempts < ${MAX_ATTEMPTS} ORDER BY received_at`)
@@ -62,9 +61,9 @@ export async function processInbox(): Promise<void> {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const attempts = inboxRow.attempts + 1;
-        console.error(`Event ${inboxRow.request_id} failed (attempt ${attempts}/${MAX_ATTEMPTS}): ${message}`);
+        log("inbox_event_failed", { requestId: inboxRow.request_id, attempts, maxAttempts: MAX_ATTEMPTS, message });
         if (attempts >= MAX_ATTEMPTS) {
-          console.error(`ALERT: event ${inboxRow.request_id} (${inboxRow.event_type}) exhausted all retries and needs manual review`);
+          log("inbox_event_exhausted", { requestId: inboxRow.request_id, eventType: inboxRow.event_type });
         }
         db.prepare("UPDATE webhook_inbox SET attempts = attempts + 1, last_error = ? WHERE request_id = ?").run(
           message,
@@ -72,7 +71,5 @@ export async function processInbox(): Promise<void> {
         );
       }
     }
-  } finally {
-    processing = false;
-  }
+  });
 }

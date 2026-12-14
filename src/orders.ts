@@ -1,5 +1,6 @@
 import { TokenError } from "@nomba/node-sdk";
 import { cardRefund, cardSale } from "./accounting.js";
+import { config } from "./config.js";
 import { atomically, db, row } from "./db.js";
 import { formatNaira, parseAmountToKobo, toKobo, toNaira } from "./money.js";
 import { nomba } from "./nomba.js";
@@ -72,7 +73,7 @@ export async function payWithCard({
       customerEmail: customer.email,
       amount: toNaira(amountKobo),
       currency: "NGN",
-      callbackUrl: `${process.env.APP_URL}/orders/${reference}`,
+      callbackUrl: `${config.appUrl}/orders/${reference}`,
     },
   });
 
