@@ -10,10 +10,8 @@ await import("../src/counter.js");
 const { post } = await import("../src/ledger.js");
 const { cashEffect, postCorrection, proveBalance, reconcile } = await import("../src/reconciliation.js");
 const { startFakeNomba } = await import("./helpers.js");
-const { FakeNomba } = await import("./fake-nomba.js");
 
-let nomba: InstanceType<typeof FakeNomba>;
-beforeEach(() => (nomba = startFakeNomba()));
+beforeEach(() => startFakeNomba());
 
 function insertStatementLine(overrides: Partial<Record<string, unknown>>) {
   const line = {
@@ -157,9 +155,15 @@ test("the proof holds: Nomba minus the ledger equals every open item's differenc
     .get() as { diff: number };
 
   // Pick a Nomba balance that is exactly the ledger's balance plus every open item's diff - the
-  // only value for which the proof should actually hold.
+  // only value for which the proof should actually hold. Give it the latest time_updated of any
+  // statement line inserted so far, so proveBalance's "most recent wallet balance" picks it up.
   const nombaKobo = ledgerKobo.kobo + openDiff.diff;
-  nomba.balanceNaira = nombaKobo / 100;
+  insertStatementLine({
+    transaction_id: "nid-proof-balance",
+    match_key: "ezm-proof-balance",
+    wallet_balance_kobo: nombaKobo,
+    time_updated: "2026-12-31T23:59:59",
+  });
 
   const proof = await proveBalance();
   assert.equal(proof.nombaKobo, nombaKobo);
@@ -169,7 +173,12 @@ test("the proof holds: Nomba minus the ledger equals every open item's differenc
 });
 
 test("the proof fails loudly when Nomba's balance doesn't match what the open items explain", async () => {
-  nomba.balanceNaira = 999999.99;
+  insertStatementLine({
+    transaction_id: "nid-proof-mismatch",
+    match_key: "ezm-proof-mismatch",
+    wallet_balance_kobo: 99999999,
+    time_updated: "2027-01-01T00:00:00",
+  });
 
   const proof = await proveBalance();
   assert.notEqual(proof.differenceKobo, proof.explainedKobo, "an arbitrary real balance should not coincidentally match");
