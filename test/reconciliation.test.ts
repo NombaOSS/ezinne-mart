@@ -180,3 +180,13 @@ test("the proof fails loudly when Nomba's balance doesn't match what the open it
   const proof = await proveBalance();
   assert.notEqual(proof.differenceKobo, proof.explainedKobo, "an arbitrary real balance should not coincidentally match");
 });
+
+test("the proof refuses to run before any statement has been imported", async () => {
+  db.exec("BEGIN");
+  try {
+    db.exec("DELETE FROM nomba_statement");
+    await assert.rejects(() => proveBalance(), /No imported statement line carries a wallet balance yet/);
+  } finally {
+    db.exec("ROLLBACK");
+  }
+});
