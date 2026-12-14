@@ -199,3 +199,26 @@ test("saveCardFromWebhook verifies with Nomba and matches the card that was actu
   assert.equal(sub.status, "ACTIVE");
   assert.equal(sub.token_key, "tok_new", "matched the card Nomba confirmed was used, not just any saved card");
 });
+
+test("saveCardFromWebhook flags for review instead of retrying forever on an amount mismatch", async () => {
+  const customer = row<{ id: number }>(db.prepare("SELECT id FROM customers WHERE email = 'ada@example.com'").get());
+  (nomba.checkout as unknown as Record<string, unknown>).createOrder = async () => ({
+    checkoutLink: "https://pay.example/sub",
+    orderReference: "ignored",
+  });
+  const { id } = await startSubscription({ customerId: customer.id, basket: "weekly veggies", amount: 5000 });
+
+  nomba.checkout.fetchTransaction = (async () => ({
+    order: { amount: 1 }, // not the ₦5,000 the subscription was created for
+    transactionDetails: { status: "PAYMENT SUCCESSFUL" },
+  })) as typeof nomba.checkout.fetchTransaction;
+
+  const { saveCardFromWebhook } = await import("../src/subscriptions.js");
+  await saveCardFromWebhook({
+    event_type: "payment_success",
+    data: { order: { orderReference: `ezm-sub-${id}-first` } },
+  });
+
+  const sub = db.prepare("SELECT status FROM subscriptions WHERE id = ?").get(id) as { status: string };
+  assert.equal(sub.status, "NEEDS_REVIEW", "a real mismatch won't fix itself on retry, so a human has to look");
+});

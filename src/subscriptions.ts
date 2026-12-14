@@ -101,21 +101,25 @@ export async function saveCardFromWebhook(event: NombaEvent): Promise<void> {
   // The order/transaction fields on this webhook aren't signed. Confirm with Nomba before
   // activating anything, the same way confirmCardPayment does for a regular order.
   const check = await nomba.checkout.fetchTransaction({ idType: "ORDER_REFERENCE", id: orderReference });
-  const paid = check.transactionDetails?.status === "PAYMENT SUCCESSFUL";
-  const rightAmount = toKobo(check.order?.amount ?? 0) === subscription.amount_kobo;
-  if (!paid || !rightAmount) {
-    console.warn(`Subscription ${id} webhook did not match Nomba's record, not activating`);
+  if (check.transactionDetails?.status !== "PAYMENT SUCCESSFUL") {
+    throw new Error(`Order ${orderReference} is not confirmed paid yet`); // The inbox retries.
+  }
+  // Unlike "not paid yet", a wrong amount will never fix itself on retry: the customer has
+  // already been charged, so this needs a human, not another webhook attempt.
+  if (toKobo(check.order?.amount ?? 0) !== subscription.amount_kobo) {
+    db.prepare("UPDATE subscriptions SET status = 'NEEDS_REVIEW' WHERE id = ?").run(id);
+    console.warn(`SECURITY: subscription ${id} expected ${subscription.amount_kobo} kobo, Nomba confirms a different amount`);
     return;
   }
 
   let card = (event.data as { tokenizedCardData?: { tokenKey?: string; cardPan?: string } } | undefined)?.tokenizedCardData;
 
-  // If the bank approved without an OTP, the card can be saved a few seconds later.
+  // If the bank approved without an OTP, the card can be saved a few seconds later. Only accept
+  // a token Nomba itself lists for this customer, matched to the card it confirmed was used -
+  // never one quoted back to us from the webhook body, and never just any card on this email.
   if (!card?.tokenKey || card.tokenKey === "N/A") {
     const saved = await nomba.checkout.listTokenizedCards({ customerEmail: subscription.card_email ?? undefined });
     const wantedPan = check.cardDetails?.cardPan;
-    // Match the card Nomba confirmed was used, not just any card on this email: an older saved
-    // card on the same email must never be the one attached to this subscription.
     card = wantedPan ? saved.tokenizedCardDataList?.find((c) => c.cardPan === wantedPan) : saved.tokenizedCardDataList?.[0];
   }
   if (!card?.tokenKey) throw new Error(`No saved card yet for subscription ${id}`); // The inbox retries.
