@@ -389,12 +389,23 @@ export interface ReconProof {
 }
 
 // Every naira of difference between Nomba and the ledger must be explained by an open item from
-// a run that has already happened. This compares a live balance (now) against the last run's open
-// items, so anything that moved after that run - a sale five minutes ago, say - shows up as
-// unexplained until the next `run` catches it. That's deliberately conservative: it only ever
-// under-reports what's explained, never claims something is fine when it might not be.
+// a run that has already happened. The Nomba side is the statement's own running wallet_balance_kobo,
+// end of the most recently imported day - not a live getParentBalance() call. Live moves every time a
+// new transaction lands at Nomba, including ones nothing has imported or reconciled yet, so it drifts
+// away from a ledger/open-items pair that's anchored to the last run and makes the proof fail for
+// reasons that have nothing to do with the books being wrong.
 export async function proveBalance(): Promise<ReconProof> {
-  const nombaKobo = toKobo((await nomba.accounts.getParentBalance()).amount);
+  const latestBalance = row<{ wallet_balance_kobo: number | null } | undefined>(
+    db
+      .prepare(
+        `SELECT wallet_balance_kobo FROM nomba_statement
+         WHERE wallet_balance_kobo IS NOT NULL
+         ORDER BY time_updated DESC LIMIT 1`
+      )
+      .get()
+  );
+  if (!latestBalance) throw new Error("No imported statement line carries a wallet balance yet; run importStatement first");
+  const nombaKobo = latestBalance.wallet_balance_kobo!;
   const ledgerKobo = balanceOf("nomba_balance");
 
   const latest = row<ReconItemRow[]>(
